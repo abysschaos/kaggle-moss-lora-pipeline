@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.9.0")
-        self.assertEqual(train_local._load_app_version(), "1.9.0")
+        self.assertEqual(ver, "1.9.1")
+        self.assertEqual(train_local._load_app_version(), "1.9.1")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)
@@ -90,10 +90,19 @@ class PresetsAndMathTest(unittest.TestCase):
             self.assertIsNotNone(preset_obj)
             self.assertIn(pid, CLOUD_T4X2_OVERRIDES)
 
+            expected_ema = "power" if pid in ("style", "multi_style", "lokr_style", "pixel_style", "muon_style") else "0.0"
+            expected_loraplus = (
+                "4.0" if pid in ("character", "multi_char", "concept")
+                else ("2.0" if pid == "antifit_char" else None)
+            )
             for target in ("local", "kaggle_t4x2"):
                 vals, notes = resolve_preset_for_target(pid, target)
                 self.assertTrue(vals, f"preset {pid} resolved empty")
-                self.assertEqual(vals.get("ema"), "0.0", f"preset {pid} should default EMA to 0.0")
+                self.assertEqual(vals.get("ema"), expected_ema, f"preset {pid} EMA mismatch")
+                if expected_loraplus is not None:
+                    self.assertEqual(vals.get("loraplus_ratio"), expected_loraplus, f"preset {pid} LoRA+ mismatch")
+                if pid == "pixel_style":
+                    self.assertEqual(vals.get("resample"), "nearest")
                 self.assertEqual(vals.get("trigger_word"), "", f"preset {pid} should not hardcode fake trigger")
 
                 raw = {
@@ -623,6 +632,15 @@ class PresetsAndMathTest(unittest.TestCase):
                 app.on_dynamic_controls_changed()
                 self.assertEqual(app.var_sample_every.get(), "0")
                 self.assertEqual(app.var_teacher_mode.get(), "none")
+                # pixel_style 自动切入 nearest；OFT/T-LoRA 自动锁定 DoRA=False & LoRA+=1.0
+                app.apply_preset("pixel_style")
+                self.assertEqual(app.var_resample.get(), "nearest")
+                app.var_dora.set(True)
+                app.var_loraplus_ratio.set("2.0")
+                app.var_algo.set("oft")
+                app.on_dynamic_controls_changed()
+                self.assertFalse(app.var_dora.get())
+                self.assertEqual(app.var_loraplus_ratio.get(), "1.0")
                 root.update_idletasks()
         finally:
             if app is not None:
@@ -640,6 +658,372 @@ class PresetsAndMathTest(unittest.TestCase):
                 root.destroy()
             except Exception:
                 pass
+
+    def test_bugfix_nearest_resample_jsonl_short_and_tag_trigger_lock(self):
+        import io
+        import shutil
+        import importlib.util
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t_dir = Path(tmp) / "KohakuMossTrainer"
+            # 复制最小可导入引擎包验证真实兼容补丁、幂等性与解码/模板渲染行为
+            for pkg_rel in ("src/kohakumoss_data", "src/kohakumoss_common"):
+                real_pkg = PROJECT_ROOT / "KohakuMossTrainer" / pkg_rel
+                if real_pkg.is_dir():
+                    shutil.copytree(real_pkg, t_dir / pkg_rel)
+            entry_dst = t_dir / "src/kohakumoss/training/entry.py"
+            entry_src = PROJECT_ROOT / "KohakuMossTrainer" / "src/kohakumoss/training/entry.py"
+            if entry_src.is_file():
+                entry_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(entry_src, entry_dst)
+
+            train_local.apply_compatibility_patches(t_dir)
+            patched_dec = (t_dir / "src/kohakumoss_data/loader/decode.py").read_text(encoding="utf-8")
+            patched_tpl = (t_dir / "src/kohakumoss_data/caption/template.py").read_text(encoding="utf-8")
+            self.assertIn("MOSS_PIPELINE_PATCH_NEAREST_RESAMPLE", patched_dec)
+            self.assertIn("MOSS_PIPELINE_PATCH_JSONL_SHORT_NL", patched_tpl)
+            compile(patched_dec, "decode.py", "exec")
+            compile(patched_tpl, "template.py", "exec")
+            # 二次补丁严格幂等
+            train_local.apply_compatibility_patches(t_dir)
+            self.assertEqual((t_dir / "src/kohakumoss_data/loader/decode.py").read_text(encoding="utf-8"), patched_dec)
+            self.assertEqual((t_dir / "src/kohakumoss_data/caption/template.py").read_text(encoding="utf-8"), patched_tpl)
+
+            # 实测补丁后 Decoder(resample="nearest") 缩图保持硬边像素且无 reducing_gap ValueError
+            import types as _py_types
+            sys_bak = list(sys.path)
+            saved_mods = {
+                k: sys.modules.pop(k)
+                for k in list(sys.modules)
+                if k == "torch" or k.startswith("kohakumoss")
+            }
+            try:
+                src_base = t_dir / "src"
+                sys.path.insert(0, str(src_base))
+                fake_torch = _py_types.ModuleType("torch")
+                fake_torch.Tensor = type("Tensor", (), {})
+                fake_torch.dtype = type("dtype", (), {})
+                sys.modules["torch"] = fake_torch
+
+                def _pkg_stub(name: str, rel_dir: str):
+                    m = _py_types.ModuleType(name)
+                    m.__path__ = [str(src_base / rel_dir)]
+                    sys.modules[name] = m
+
+                def _load_mod(name: str, rel_file: str):
+                    spec = importlib.util.spec_from_file_location(name, str(src_base / rel_file))
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+
+                _pkg_stub("kohakumoss_common", "kohakumoss_common")
+                _pkg_stub("kohakumoss_data", "kohakumoss_data")
+                _pkg_stub("kohakumoss_data.format", "kohakumoss_data/format")
+                _pkg_stub("kohakumoss_data.loader", "kohakumoss_data/loader")
+                _pkg_stub("kohakumoss_data.caption", "kohakumoss_data/caption")
+
+                _load_mod("kohakumoss_common.registry", "kohakumoss_common/registry.py")
+                _load_mod("kohakumoss_data.types", "kohakumoss_data/types.py")
+                _load_mod("kohakumoss_data.registry", "kohakumoss_data/registry.py")
+                _load_mod("kohakumoss_data.format.header", "kohakumoss_data/format/header.py")
+                decode_mod = _load_mod("kohakumoss_data.loader.decode", "kohakumoss_data/loader/decode.py")
+                _load_mod("kohakumoss_data.caption.tags", "kohakumoss_data/caption/tags.py")
+                _load_mod("kohakumoss_data.caption.json_text", "kohakumoss_data/caption/json_text.py")
+                tpl_mod = _load_mod("kohakumoss_data.caption.template", "kohakumoss_data/caption/template.py")
+
+                Decoder = decode_mod.Decoder
+                MixTemplate = tpl_mod.MixTemplate
+                NaturalTemplate = tpl_mod.NaturalTemplate
+                TagTemplate = tpl_mod.TagTemplate
+                CatalogRow = sys.modules["kohakumoss_data.types"].CatalogRow
+                import numpy as np
+
+                px_img = Image.new("RGB", (16, 16), (0, 0, 0))
+                px_img.putpixel((0, 0), (255, 0, 0))
+                buf = io.BytesIO()
+                px_img.save(buf, format="PNG")
+                dec = Decoder(resample="nearest")
+                arr = dec(buf.getvalue(), (0, 0, 16, 16), (32, 32), flip=False)
+                self.assertEqual(arr.shape, (32, 32, 3))
+                self.assertEqual(tuple(int(x) for x in arr[0, 0]), (255, 0, 0))
+                self.assertEqual(tuple(int(x) for x in arr[2, 2]), (0, 0, 0))
+
+                # 实测 TagTemplate(keep_first=1, underscores=False) 50 次采样触发词下划线与 0 号位 100% 不丢失
+                row = CatalogRow(
+                    id=0,
+                    locator="duskming_01.png",
+                    w=1024,
+                    h=1024,
+                    tags=["duskming_style", "1girl", "blue_hair", "rainy_street"],
+                    caption_nl="duskming_style, A long natural language scene.",
+                    json={"short": "duskming_style, A short portrait."},
+                )
+                tag_tpl = TagTemplate(keep_first=1, underscores=False, shuffle=True, tag_dropout=0.25)
+                rng = np.random.default_rng(42)
+                for _ in range(50):
+                    rendered = tag_tpl.render(row, rng)
+                    self.assertTrue(rendered.startswith("duskming_style"), rendered)
+
+                # 实测 MixTemplate + NaturalTemplate(p_short=0.35) 在多次变体渲染下同时命中完整 caption、short 与 tags
+                nl_tpl = NaturalTemplate(p_short=0.35)
+                nl_seen = {nl_tpl.render(row, np.random.default_rng(seed)) for seed in range(24)}
+                self.assertIn("duskming_style, A long natural language scene.", nl_seen)
+                self.assertIn("duskming_style, A short portrait.", nl_seen)
+
+                mix_tpl = MixTemplate(
+                    p_nl=0.75,
+                    nl={"template": "nl", "p_short": 0.35},
+                    tags={"template": "tags", "keep_first": 1, "underscores": False, "shuffle": True, "tag_dropout": 0.1},
+                )
+                mix_seen = [mix_tpl.render(row, np.random.default_rng(seed)) for seed in range(30)]
+                self.assertTrue(all(x.startswith("duskming_style") for x in mix_seen))
+                self.assertIn("duskming_style, A short portrait.", mix_seen)
+                self.assertIn("duskming_style, A long natural language scene.", mix_seen)
+            finally:
+                sys.path[:] = sys_bak
+                for mname in list(sys.modules):
+                    if mname == "torch" or mname.startswith("kohakumoss"):
+                        sys.modules.pop(mname, None)
+                sys.modules.update(saved_mods)
+
+        # 验证 _sync_jsonl_with_trigger 同步注入 short 字段并保持 1 行输入 -> 1 行输出
+        with tempfile.TemporaryDirectory() as tmp:
+            p_src = Path(tmp) / "src.jsonl"
+            p_dst = Path(tmp) / "dst.jsonl"
+            p_src.write_text(
+                json.dumps({
+                    "image": "a.png",
+                    "caption": "detailed scene",
+                    "short": "concise portrait",
+                    "tags": ["1girl", "solo"],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            n = train_local._sync_jsonl_with_trigger(p_src, p_dst, {"a.png"}, "my_trig")
+            self.assertEqual(n, 1)
+            out_rec = json.loads(p_dst.read_text(encoding="utf-8").strip())
+            self.assertEqual(out_rec["caption"], "my_trig, detailed scene")
+            self.assertEqual(out_rec["short"], "my_trig, concise portrait")
+            self.assertEqual(out_rec["tags"][0], "my_trig")
+
+    def test_bugfix_oft_tlora_dora_guard_cloud_payload_notebook_and_ddp_teacher_guard(self):
+        from core.kaggle_bridge import _build_configured_notebook_json, build_cloud_config_payload
+        from core.trainer_runner import build_train_command, validate_training_params
+        import ast
+
+        # 1. OFT / T-LoRA 强制禁用 DoRA，且 OFT 锁定 loraplus_ratio=1.0
+        base_raw = {
+            "data_dir": str(PROJECT_ROOT),
+            "multi_subset": False,
+            "subsets": [],
+            "comfy_models_dir": "",
+            "output_dir": "./output",
+            "lora_name": "oft_test",
+            "trigger_word": "",
+            "precision": "bf16",
+            "base_precision": "fp8_compute",
+            "vram_preset": "24g",
+            "resolution": "1024",
+            "text_device": "cuda-ring",
+            "vae_device": "cuda",
+            "algo": "oft",
+            "dora": True,
+            "target_preset": "attn-mlp",
+            "loraplus_ratio": "3.0",
+            "rank": "8",
+            "alpha": "32.0",
+            "lr": "1e-4",
+            "repeats": "4",
+            "epochs": "4",
+            "steps": "200",
+            "save_every": "50",
+            "grad_acc": "1",
+            "timestep_mu": "-0.45",
+            "tune": "off",
+            "copy_to_comfy_loras": False,
+            **ADVANCED_DEFAULTS,
+            "resample": "nearest",
+            "background": "gray",
+            "tlora_min_rank": "2",
+            "tlora_alpha": "1.5",
+        }
+        cleaned_oft, err_oft = validate_training_params(base_raw)
+        self.assertIsNone(err_oft)
+        self.assertFalse(cleaned_oft["dora"])
+        self.assertEqual(cleaned_oft["loraplus_ratio"], "1.0")
+        self.assertEqual(cleaned_oft["resample"], "nearest")
+        self.assertEqual(cleaned_oft["background"], "gray")
+        self.assertEqual(cleaned_oft["tlora_min_rank"], 2)
+        self.assertEqual(cleaned_oft["tlora_alpha"], 1.5)
+        cmd = build_train_command(cleaned_oft, "fresh")
+        self.assertNotIn("--dora", cmd)
+        self.assertIn("--resample", cmd)
+        self.assertEqual(cmd[cmd.index("--resample") + 1], "nearest")
+        self.assertIn("--background", cmd)
+        self.assertEqual(cmd[cmd.index("--background") + 1], "gray")
+        self.assertIn("--tlora_min_rank", cmd)
+        self.assertEqual(cmd[cmd.index("--tlora_min_rank") + 1], "2")
+        self.assertIn("--tlora_alpha", cmd)
+        self.assertEqual(cmd[cmd.index("--tlora_alpha") + 1], "1.5")
+
+        # T-LoRA 参数穿透 + 同步禁用 DoRA，但保留 LoRA+ 比例
+        tlora_raw = {**base_raw, "algo": "tlora", "dora": True, "loraplus_ratio": "3.0", "rank": "32"}
+        cleaned_tl, err_tl = validate_training_params(tlora_raw)
+        self.assertIsNone(err_tl)
+        self.assertFalse(cleaned_tl["dora"])
+        self.assertEqual(cleaned_tl["loraplus_ratio"], "3.0")
+
+        # 2. safetensors 无 metadata 时识别 OFT / T-LoRA
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_oft = Path(tmp) / "m_oft.safetensors"
+            sf_oft.write_bytes(self._make_minimal_safetensors({"lora_unet_b0.oft_blocks": [8, 64, 64]}, {}))
+            i_oft = train_local.inspect_safetensors_lora(sf_oft)
+            self.assertEqual(i_oft["algo"], "oft")
+            self.assertEqual(i_oft["rank"], 8)
+            self.assertEqual(i_oft["alpha"], 0.0)
+
+            sf_tl = Path(tmp) / "m_tlora.safetensors"
+            sf_tl.write_bytes(self._make_minimal_safetensors({
+                "lora_unet_b0.p_layer.weight": [16, 128],
+                "lora_unet_b0.lambda_layer": [16],
+            }, {}))
+            i_tl = train_local.inspect_safetensors_lora(sf_tl)
+            self.assertEqual(i_tl["algo"], "tlora")
+            self.assertEqual(i_tl["rank"], 16)
+
+        # 3. build_cloud_config_payload 保留高显存/compute/cuda-ring/resample，同时归一本机 8g/cpu 到 auto
+        payload_hi = build_cloud_config_payload(cleaned_oft, {"accelerator": "NvidiaTeslaT4", "variant": "heal"})
+        self.assertEqual(payload_hi["vram_preset"], "24g")
+        self.assertEqual(payload_hi["base_precision"], "fp8_compute")
+        self.assertEqual(payload_hi["text_device"], "cuda-ring")
+        self.assertEqual(payload_hi["resample"], "nearest")
+        self.assertEqual(payload_hi["background"], "gray")
+        self.assertEqual(payload_hi["tlora_min_rank"], 2)
+        self.assertEqual(payload_hi["tlora_alpha"], 1.5)
+
+        low_raw = {**base_raw, "algo": "lora", "vram_preset": "8g", "text_device": "cpu", "base_precision": "auto"}
+        cleaned_low, _ = validate_training_params(low_raw)
+        payload_low = build_cloud_config_payload(cleaned_low, {"accelerator": "NvidiaTeslaT4"})
+        self.assertEqual(payload_low["vram_preset"], "auto")
+        self.assertEqual(payload_low["text_device"], "auto")
+
+        # 4. kaggle_moss_lora_training.ipynb 合法 JSON 且完整同步注入 v1.9.0 参数
+        nb_file = PROJECT_ROOT / "notebooks" / "kaggle_moss_lora_training.ipynb"
+        nb_raw = json.loads(nb_file.read_text(encoding="utf-8"))
+        self.assertEqual(nb_raw["nbformat"], 4)
+        p_nb = build_cloud_config_payload(cleaned_oft, {"accelerator": "NvidiaTeslaT4", "variant": "heal"})
+        p_nb["caption_template"] = "mix"
+        p_nb["int8_compute"] = True
+        p_nb["sample_every"] = 50
+        p_nb["teacher_mode"] = "weights"
+        nb_injected = _build_configured_notebook_json(nb_file, p_nb, low_raw)
+        cfg_src = "".join(nb_injected["cells"][3]["source"])
+        self.assertIn("RESAMPLE = 'nearest'", cfg_src)
+        self.assertIn("BACKGROUND = 'gray'", cfg_src)
+        self.assertIn("TLORA_MIN_RANK = 2", cfg_src)
+        self.assertIn("TLORA_ALPHA = 1.5", cfg_src)
+        self.assertIn("CAPTION_TEMPLATE = 'mix'", cfg_src)
+        self.assertIn("INT8_COMPUTE = True", cfg_src)
+        self.assertIn("SAMPLE_EVERY = 50", cfg_src)
+        self.assertIn("TEACHER_MODE = 'weights'", cfg_src)
+
+        # 验证 train_moss.py --dry_config_check 完整穿透 v1.9.1 新参数
+        p_tl = build_cloud_config_payload(cleaned_tl, {"accelerator": "NvidiaTeslaT4", "variant": "heal"})
+        dry_proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "train_moss.py"),
+                "--config_json",
+                json.dumps(p_tl),
+                "--dry_config_check",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
+        dry_payload = json.loads(dry_proc.stdout)
+        self.assertEqual(dry_payload["algo"], "tlora")
+        self.assertEqual(dry_payload["resample"], "nearest")
+        self.assertEqual(dry_payload["background"], "gray")
+        self.assertEqual(int(dry_payload["tlora_min_rank"]), 2)
+        self.assertAlmostEqual(float(dry_payload["tlora_alpha"]), 1.5, places=5)
+        self.assertFalse(bool(dry_payload["dora"]))
+
+        # 多子集 loss_weight 档案规范化 + 钳制 + 云端计划穿透
+        from core.task_profiles import sanitize_profile_config
+        from core.kaggle_bridge import _build_subset_plan
+        prof = sanitize_profile_config({
+            "multi_subset": True,
+            "subsets": [
+                {"name": "main", "path": str(PROJECT_ROOT), "repeats": 4, "trigger": "t1", "loss_weight": 0.35, "enabled": True},
+                {"name": "reg", "path": str(PROJECT_ROOT), "repeats": 1, "trigger": "", "loss_weight": 99.0, "enabled": True},
+            ],
+        })
+        self.assertAlmostEqual(prof["subsets"][0]["loss_weight"], 0.35)
+        self.assertAlmostEqual(prof["subsets"][1]["loss_weight"], 5.0)
+        plan = _build_subset_plan({"multi_subset": True, "subsets": prof["subsets"], "trigger_word": ""})
+        self.assertAlmostEqual(plan[0]["loss_weight"], 0.35)
+        self.assertAlmostEqual(plan[1]["loss_weight"], 5.0)
+
+        # 5. train_moss Dual-T4 DDP + Teacher Guard 必须降级到 low / 6144 防 OOM
+        src_moss = (PROJECT_ROOT / "train_moss.py").read_text(encoding="utf-8")
+        tree_m = ast.parse(src_moss)
+        ns_m = {}
+        for node in tree_m.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_resolve_ddp_16g_profile":
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "train_moss.py", "exec"), ns_m)
+        self.assertEqual(ns_m["_resolve_ddp_16g_profile"]("weights", 0)[:2], ("low", 6144))
+        self.assertEqual(ns_m["_resolve_ddp_16g_profile"]("none", 50)[:2], ("low", 8192))
+        self.assertEqual(ns_m["_resolve_ddp_16g_profile"]("none", 0)[:2], ("ckpt-resident", 9216))
+
+    def test_bugfix_bmp_support_and_enhanced_dataset_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "ds"
+            ws = root / "ws"
+            ds.mkdir()
+            from PIL import Image
+
+            # 生成 .bmp 测试图与 6 张同质句首重复 + 否定词 + 完全重复 MD5 图片，验证全部新审计维度
+            base_im = Image.new("RGB", (800, 800), (40, 80, 120))
+            bmp_p = ds / "pix_00.bmp"
+            base_im.save(bmp_p, format="BMP")
+            (ds / "pix_00.txt").write_text('A crisp portrait with "no problem" in a sign.', encoding="utf-8")  # 引号内 no 不应误报！
+
+            dup_im = Image.new("RGB", (800, 800), (200, 100, 50))
+            for idx in range(1, 7):
+                p = ds / f"img_{idx:02d}.png"
+                if idx <= 2:
+                    dup_im.save(p, format="PNG")  # img_01 与 img_02 内容字节完全一致
+                else:
+                    Image.new("RGB", (800, 800), (20 * idx, 50, 90)).save(p, format="PNG")
+                cap = (
+                    "A digital illustration of a young girl standing without accessories in studio."
+                    if idx == 1 else
+                    "A digital illustration of a young girl standing in a quiet sunlit room."
+                )
+                (ds / f"img_{idx:02d}.txt").write_text(cap, encoding="utf-8")
+
+            train_local.prepare_dataset_structure(ds, ws, 4, "bmp_lora", "pix_trig")
+            self.assertTrue((ws / "4_bmp_lora" / "pix_00.bmp").is_file())
+
+            audit = train_local.audit_dataset_directories(
+                [{"name": "ds", "path": str(ds), "trigger": "pix_trig", "enabled": True}],
+                max_tokens=8192,
+                resolution=1024,
+            )
+            self.assertEqual(audit["total_images"], 7)
+            self.assertEqual(len(audit["negation_captions"]), 1)
+            self.assertIn("img_01.png", audit["negation_captions"][0])
+            self.assertEqual(len(audit["high_ngram_overlap"]), 1)
+            self.assertGreaterEqual(len(audit["duplicate_images"]), 1)
+            self.assertIn("corrupt_exif", audit)
+            self.assertIsInstance(audit["corrupt_exif"], list)
 
     @staticmethod
     def _make_minimal_safetensors(shapes: dict, metadata: dict) -> bytes:

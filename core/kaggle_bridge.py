@@ -1,9 +1,11 @@
 """Zero-dependency Kaggle CLI & Cloud API bridge for headless dataset upload, kernel push, status polling, output sync, and offline bundle export."""
 
+import contextlib
 import datetime
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import os
 import re
@@ -12,13 +14,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 
 from .config_store import PROJECT_ROOT, SUPPORTED_IMAGE_EXTS, resolve_cli_python
-from .trainer_runner import NO_WINDOW
+from .trainer_runner import NO_WINDOW, force_kill_process_tree
 
 KAGGLE_CONFIG_DIR = Path.home() / ".kaggle"
 KAGGLE_JSON_PATH = KAGGLE_CONFIG_DIR / "kaggle.json"
@@ -137,8 +141,203 @@ def _resolve_pip_python_for_kaggle() -> list:
     return [resolve_cli_python()]
 
 
-def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None) -> tuple:
-    """运行子进程并逐行流式回调输出，返回 (returncode, combined_text)。"""
+def detect_system_proxy_url() -> str:
+    """探测本机活跃 HTTP/HTTPS/SOCKS 代理地址：优先环境变量，其次系统代理（Windows Internet Settings / FlClash），无代理返回空串。"""
+    for env_key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        raw = str(os.environ.get(env_key, "") or "").strip()
+        if raw:
+            if "://" not in raw:
+                return f"http://{raw}"
+            return raw
+    try:
+        sys_proxies = urllib.request.getproxies() or {}
+        for scheme in ("https", "http", "all"):
+            cand = str(sys_proxies.get(scheme, "") or "").strip()
+            if cand:
+                if "://" not in cand:
+                    return f"http://{cand}"
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
+def _build_curl_net_args(proxy_url: str = "") -> list:
+    """构造 curl 防 IPv6 直连泄漏参数（始终强制 IPv4，若存在系统代理则显式注入 -x）。"""
+    args = ["-4"]
+    clean_proxy = str(proxy_url or "").strip()
+    if clean_proxy:
+        args.extend(["-x", clean_proxy])
+    return args
+
+
+def _parse_curl_size_bytes(token: str) -> float:
+    """将 curl 进度表体积串（如 31.2M / 512k / 1.1G / 2048）转为字节数。"""
+    s = str(token or "").strip()
+    if not s or s in ("--:--:--", "0"):
+        return 0.0
+    m = re.match(r"^(\d+(?:\.\d+)?)([kKmMgGtT]?)$", s)
+    if not m:
+        return 0.0
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+    mult = {"": 1.0, "k": 1024.0, "m": 1024.0**2, "g": 1024.0**3, "t": 1024.0**4}.get(unit, 1.0)
+    return num * mult
+
+
+def _format_curl_progress_line(segment: str, label: str, total_bytes: int = 0) -> str:
+    """从 curl --progress-meter 的单帧输出解析实时已上传量、百分比与速率，不可解析时返回空串。"""
+    tokens = segment.strip().split()
+    if len(tokens) < 12 or not tokens[0].isdigit():
+        return ""
+    xferd_tok = tokens[5]
+    avg_up_tok = tokens[7]
+    cur_spd_tok = tokens[11]
+    xferd_b = _parse_curl_size_bytes(xferd_tok)
+    if xferd_b <= 0:
+        return ""
+    speed_tok = cur_spd_tok if _parse_curl_size_bytes(cur_spd_tok) > 0 else avg_up_tok
+    if _parse_curl_size_bytes(speed_tok) <= 0:
+        speed_tok = "0B"
+    if total_bytes > 0:
+        pct = min(100, int(round(xferd_b * 100.0 / total_bytes)))
+        tot_mb = total_bytes / (1024**2)
+        return f"  ↳ [上传进度] {label}: {pct}% | 已传 {xferd_tok} / {tot_mb:.1f}M | 速率 {speed_tok}/s\n"
+    return f"  ↳ [上传进度] {label}: 已传 {xferd_tok} | 速率 {speed_tok}/s\n"
+
+
+def _run_curl_upload_with_progress(
+    cmd: list,
+    *,
+    label: str,
+    total_bytes: int = 0,
+    on_log=None,
+    timeout: int = 340,
+    cancel_event=None,
+    on_proc=None,
+    env: dict = None,
+) -> subprocess.CompletedProcess:
+    """执行带实时进度回显、超低速退出感知及可随时中断强杀的 curl 上传命令。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return subprocess.CompletedProcess(cmd, -99, "", "CANCELLED_BY_USER")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        creationflags=NO_WINDOW,
+    )
+    if on_proc:
+        try:
+            on_proc(proc)
+        except Exception:
+            pass
+
+    stdout_chunks = []
+    stderr_tail = []
+    last_log_t = [0.0]
+
+    def _read_stdout():
+        try:
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                stdout_chunks.append(chunk)
+        except Exception:
+            pass
+
+    def _read_stderr():
+        buf = b""
+        try:
+            while True:
+                chunk = proc.stderr.read(512)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]+", buf)
+                buf = parts.pop()
+                for raw_seg in parts:
+                    seg = raw_seg.decode("utf-8", errors="replace").strip()
+                    if not seg:
+                        continue
+                    stderr_tail.append(seg)
+                    if len(stderr_tail) > 20:
+                        del stderr_tail[0]
+                    prog_line = _format_curl_progress_line(seg, label, total_bytes=total_bytes)
+                    if prog_line and on_log:
+                        now = time.monotonic()
+                        if now - last_log_t[0] >= 2.2:
+                            last_log_t[0] = now
+                            on_log(prog_line)
+            if buf:
+                seg = buf.decode("utf-8", errors="replace").strip()
+                if seg:
+                    stderr_tail.append(seg)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    cancelled = False
+    timed_out = False
+    deadline = time.monotonic() + max(5, int(timeout))
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                force_kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
+                force_kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            time.sleep(0.15)
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    finally:
+        t_out.join(timeout=1.5)
+        t_err.join(timeout=1.5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        if on_proc:
+            try:
+                on_proc(None)
+            except Exception:
+                pass
+
+    stdout_txt = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_txt = "\n".join(stderr_tail)
+    if cancelled:
+        return subprocess.CompletedProcess(cmd, -99, stdout_txt, "CANCELLED_BY_USER")
+    if timed_out:
+        return subprocess.CompletedProcess(cmd, 28, stdout_txt, f"Upload timed out after {timeout}s\n{stderr_txt}".strip())
+    return subprocess.CompletedProcess(cmd, int(proc.returncode or 0), stdout_txt, stderr_txt)
+
+
+def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None, cancel_event=None, on_proc=None) -> tuple:
+    """运行子进程并逐行流式回调输出，支持实时取消强杀，返回 (returncode, combined_text)。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return -99, "CANCELLED_BY_USER"
+
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -151,13 +350,56 @@ def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None) -> t
         env=env or _build_kaggle_env(),
         creationflags=NO_WINDOW,
     )
+    if on_proc:
+        try:
+            on_proc(proc)
+        except Exception:
+            pass
+
     lines = []
-    for line in iter(proc.stdout.readline, ""):
-        lines.append(line)
-        if on_log:
-            on_log(line)
-    proc.stdout.close()
-    rc = proc.wait()
+
+    def _drain():
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                lines.append(line)
+                if on_log:
+                    on_log(line)
+        except Exception:
+            pass
+
+    t_drain = threading.Thread(target=_drain, daemon=True)
+    t_drain.start()
+    cancelled = False
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                force_kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            time.sleep(0.15)
+        try:
+            rc = proc.wait(timeout=2)
+        except Exception:
+            rc = -99 if cancelled else 1
+    finally:
+        t_drain.join(timeout=1.5)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if on_proc:
+            try:
+                on_proc(None)
+            except Exception:
+                pass
+
+    if cancelled:
+        return -99, "CANCELLED_BY_USER"
     return rc, "".join(lines)
 
 
@@ -369,6 +611,26 @@ def build_cloud_config_payload(cleaned_params: dict, cloud_opts: dict = None) ->
     if save_fmt not in ("both", "comfy", "hf", "lycoris"):
         save_fmt = "both"
 
+    raw_vram_opt = str(opts.get("vram_preset") or "").strip().lower()
+    raw_vram_local = str(cleaned_params.get("vram_preset", "auto") or "auto").strip().lower()
+    if raw_vram_opt in ("auto", "6g", "8g", "12g", "16g", "24g"):
+        cloud_vram_preset = raw_vram_opt
+    elif raw_vram_local in ("16g", "24g"):
+        cloud_vram_preset = raw_vram_local
+    else:
+        cloud_vram_preset = "auto"
+
+    raw_base_prec = str(opts.get("base_precision") or cleaned_params.get("base_precision", "auto") or "auto").strip().lower()
+    cloud_base_prec = raw_base_prec if raw_base_prec in ("auto", "int8", "fp8", "fp8_compute", "compute") else "auto"
+
+    raw_te_dev = str(opts.get("text_device") or cleaned_params.get("text_device", "auto") or "auto").strip().lower()
+    if opts.get("text_device") and raw_te_dev in ("auto", "cuda", "cuda-ring", "cpu"):
+        cloud_text_dev = raw_te_dev
+    elif raw_te_dev in ("cuda", "cuda-ring"):
+        cloud_text_dev = raw_te_dev
+    else:
+        cloud_text_dev = "auto"
+
     raw_max_min = opts.get("max_run_minutes", 540)
     max_run_minutes = (
         540
@@ -410,6 +672,10 @@ def build_cloud_config_payload(cleaned_params: dict, cloud_opts: dict = None) ->
         "seed": int(cleaned_params["seed"]),
         "save_format": save_fmt,
         "resolution": res_int,
+        "resample": str(cleaned_params.get("resample", "lanczos")),
+        "background": str(cleaned_params.get("background", "white")),
+        "tlora_min_rank": int(cleaned_params.get("tlora_min_rank", 1)),
+        "tlora_alpha": float(cleaned_params.get("tlora_alpha", 1.0)),
         "save_every": int(cleaned_params["save_every"]),
         "tune": str(cleaned_params.get("tune", "off")),
         "overlong": "drop_tokens",
@@ -425,10 +691,10 @@ def build_cloud_config_payload(cleaned_params: dict, cloud_opts: dict = None) ->
         "distill_weight": float(cleaned_params.get("distill_weight", 0.05)),
         "variant": variant,
         "base_quant": base_quant,
-        "vram_preset": "auto",
+        "vram_preset": cloud_vram_preset,
         "precision": "auto",
-        "base_precision": "auto",
-        "text_device": "auto",
+        "base_precision": cloud_base_prec,
+        "text_device": cloud_text_dev,
         "vae_device": "cuda",
         "gpus": gpus_val,
         "parallel": parallel_val,
@@ -688,7 +954,7 @@ if url_str:
 """.strip()
 
 
-def _run_kaggle_dataset_op(mode: str, stage_dir: Path, notes: str, cli: dict, env: dict, on_log=None) -> tuple:
+def _run_kaggle_dataset_op(mode: str, stage_dir: Path, notes: str, cli: dict, env: dict, on_log=None, cancel_event=None, on_proc=None) -> tuple:
     """优先使用带 HTTP 响应体抓包与 convert_to_csv=False 的 Python API 子进程；不可用时回退官方 CLI (-t)。"""
     kaggle_py = _resolve_kaggle_python_exe(cli)
     if kaggle_py:
@@ -697,7 +963,7 @@ def _run_kaggle_dataset_op(mode: str, stage_dir: Path, notes: str, cli: dict, en
         cmd = [*cli["cmd"], "datasets", "version", "-p", str(stage_dir), "-m", notes, "-r", "zip", "-t"]
     else:
         cmd = [*cli["cmd"], "datasets", "create", "-p", str(stage_dir), "-r", "zip", "-t"]
-    return _stream_subprocess(cmd, stage_dir, on_log=on_log, env=env)
+    return _stream_subprocess(cmd, stage_dir, on_log=on_log, env=env, cancel_event=cancel_event, on_proc=on_proc)
 
 
 def _format_dataset_error(prefix: str, rc: int, out: str, err_hint: str) -> str:
@@ -726,6 +992,7 @@ def _build_subset_plan(raw_params: dict) -> list:
             "folder_key": folder_key,
             "rel_path": f"subsets/{folder_key}",
             "repeats": max(1, int(sub.get("repeats", 1))),
+            "loss_weight": round(max(0.05, min(5.0, float(sub.get("loss_weight", 1.0) or 1.0))), 3),
             "trigger": str(sub.get("trigger", "") or "").strip(),
         })
     return plan
@@ -756,6 +1023,7 @@ def _populate_dataset_stage_dir(stage_dir: Path, raw_params: dict) -> dict:
                 "name": item["name"],
                 "path": item["rel_path"],
                 "repeats": item["repeats"],
+                "loss_weight": item.get("loss_weight", 1.0),
                 "trigger": item["trigger"],
                 "enabled": True,
             })
@@ -843,9 +1111,13 @@ def upload_kaggle_dataset(
     on_log=None,
     verify_poll_attempts: int = 3,
     cleanup_stage: bool = True,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
     """智能创建或更新 Kaggle 私有数据集：自动清洗缓存、防标题撞车重试、抓全报错正文并异步验活。"""
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已由用户手动停止上传。"
         cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
         if not cli.get("found"):
             return False, "未找到 Kaggle CLI，请先安装并配置凭证。"
@@ -891,7 +1163,9 @@ def upload_kaggle_dataset(
         if exists:
             if on_log:
                 on_log(f"[Kaggle 图集] 检测到私有数据集 {dataset_id} 已存在，正在推送新版本...\n")
-            rc, out = _run_kaggle_dataset_op("version", Path(stage_dir), notes, cli, env, on_log=on_log)
+            rc, out = _run_kaggle_dataset_op("version", Path(stage_dir), notes, cli, env, on_log=on_log, cancel_event=cancel_event, on_proc=on_proc)
+            if rc == -99 or (cancel_event is not None and cancel_event.is_set()):
+                return False, "已由用户手动停止上传。"
             err_hint = _extract_kaggle_cli_error(out)
             if _is_op_success(rc, out, err_hint):
                 return True, f"已成功更新私有数据集版本：{dataset_id}"
@@ -899,7 +1173,9 @@ def upload_kaggle_dataset(
 
         if on_log:
             on_log(f"[Kaggle 图集] 正在创建私有数据集 {dataset_id}...\n")
-        rc, out = _run_kaggle_dataset_op("create", Path(stage_dir), notes, cli, env, on_log=on_log)
+        rc, out = _run_kaggle_dataset_op("create", Path(stage_dir), notes, cli, env, on_log=on_log, cancel_event=cancel_event, on_proc=on_proc)
+        if rc == -99 or (cancel_event is not None and cancel_event.is_set()):
+            return False, "已由用户手动停止上传。"
         err_hint = _extract_kaggle_cli_error(out)
         effective_ok = _is_op_success(rc, out, err_hint)
 
@@ -918,7 +1194,9 @@ def upload_kaggle_dataset(
                         pass
                 if on_log:
                     on_log(f"[Kaggle 图集] 检测到标题占用，已自动更换防撞车标题 [{new_title}] 并重试创建...\n")
-                rc, out = _run_kaggle_dataset_op("create", Path(stage_dir), notes, cli, env, on_log=on_log)
+                rc, out = _run_kaggle_dataset_op("create", Path(stage_dir), notes, cli, env, on_log=on_log, cancel_event=cancel_event, on_proc=on_proc)
+                if rc == -99 or (cancel_event is not None and cancel_event.is_set()):
+                    return False, "已由用户手动停止上传。"
                 err_hint = _extract_kaggle_cli_error(out)
                 effective_ok = _is_op_success(rc, out, err_hint)
                 combined_lower = f"{err_hint}\n{out}".lower()
@@ -930,7 +1208,9 @@ def upload_kaggle_dataset(
             ):
                 if on_log:
                     on_log(f"[Kaggle 图集] 数据集 {dataset_id} 已存在，自动切换为增量版本推送...\n")
-                rc2, out2 = _run_kaggle_dataset_op("version", Path(stage_dir), notes, cli, env, on_log=on_log)
+                rc2, out2 = _run_kaggle_dataset_op("version", Path(stage_dir), notes, cli, env, on_log=on_log, cancel_event=cancel_event, on_proc=on_proc)
+                if rc2 == -99 or (cancel_event is not None and cancel_event.is_set()):
+                    return False, "已由用户手动停止上传。"
                 err_hint2 = _extract_kaggle_cli_error(out2)
                 if _is_op_success(rc2, out2, err_hint2):
                     return True, f"已自动更新现有私有数据集版本：{dataset_id}"
@@ -1016,46 +1296,82 @@ def upload_zip_to_external_mirrors(
     zip_path: Path,
     on_log=None,
     max_mirrors: int = 1,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
-    """按序尝试 5 个 Kaggle 安全的免登录外链站（temp.sh / filebin.net / transfer.whalebone.io / ul.sto.care / tmpfiles.org）；默认任一站点上传成功即止，失败自动顺延下一站。返回 (ok, 直链或 '|' 拼接多镜像或报错, 明细列表)。"""
+    """按序尝试 5 个 Kaggle 安全的免登录外链站（自动穿透系统代理 + 强制 IPv4 + 实时速率进度 + 20s 低速熔断）；默认任一站成功即止，支持随时手动取消。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "已由用户手动停止上传。", []
+
     zpath = Path(zip_path).resolve()
     if not zpath.is_file() or zpath.stat().st_size == 0:
         return False, f"待上传 ZIP 文件不存在或为空：{zpath}", []
 
     curl_bin = shutil.which("curl.exe") or shutil.which("curl") or "curl"
     posix_zip = zpath.as_posix()
-    size_mb = zpath.stat().st_size / (1024**2)
+    total_bytes = int(zpath.stat().st_size)
+    size_mb = total_bytes / (1024**2)
+    max_time_sec = min(1200, max(300, int(size_mb * 4)))
+    proxy_url = detect_system_proxy_url()
+    net_args = _build_curl_net_args(proxy_url)
+
+    if on_log:
+        if proxy_url:
+            on_log(f"[外链上传] 已自动接入本机系统代理: {proxy_url} (强制 IPv4 防直连泄漏)\n")
+        else:
+            on_log("[外链上传] 未检测到系统代理，将以强制 IPv4 直连尝试候选站\n")
+        if size_mb > 100.0:
+            on_log(
+                f"  💡 提示：压缩包共 {size_mb:.1f} MB（已超过 ul.sto.care / tmpfiles.org 的 100MB 上限，将在前 3 站传输）；"
+                "若本地图集包含超清原图，建议长边压缩至 ~1536px 或切换 HF/R2 私有仓库以提速。\n"
+            )
+
     mirrors = []
     errors = []
 
-    def _run_upload(label: str, cmd: list):
+    def _run_upload(label: str, short_host: str, tail_args: list):
+        cmd = [
+            curl_bin,
+            "-S",
+            "--progress-meter",
+            *net_args,
+            "--connect-timeout", "20",
+            "--max-time", str(max_time_sec),
+            "--speed-limit", "20480",
+            "--speed-time", "20",
+            *tail_args,
+        ]
         if on_log:
             on_log(f"[外链上传] 正在向 {label} 上传 {zpath.name} ({size_mb:.2f} MB)...\n")
-        return subprocess.run(
+        return _run_curl_upload_with_progress(
             cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=320,
-            creationflags=NO_WINDOW,
+            label=short_host,
+            total_bytes=total_bytes,
+            on_log=on_log,
+            timeout=max_time_sec + 25,
+            cancel_event=cancel_event,
+            on_proc=on_proc,
         )
+
+    def _is_cancelled(res_obj=None) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        return bool(res_obj is not None and int(getattr(res_obj, "returncode", 0)) == -99)
 
     def _record_fail(host: str, detail: str, has_next: bool = True):
         errors.append(f"{host}: {detail}")
         if on_log:
             if has_next:
-                on_log(f"  ⚠️ {host} 上传失败，自动顺延尝试下一候选站...\n")
+                on_log(f"  ⚠️ {host} 上传失败（{detail[:90]}），自动顺延尝试下一候选站...\n")
             else:
                 on_log(f"  ⚠️ {host} 上传失败：{detail}\n")
 
     # 1. temp.sh（72 小时有效，单文件最高 4GB）
-    if len(mirrors) < max_mirrors:
+    if len(mirrors) < max_mirrors and not _is_cancelled():
         try:
-            res = _run_upload(
-                "temp.sh (72h/4GB)",
-                [curl_bin, "-sS", "--connect-timeout", "20", "--max-time", "300", "-F", f"file=@{posix_zip}", "https://temp.sh/upload"],
-            )
+            res = _run_upload("temp.sh (72h/4GB)", "temp.sh", ["-F", f"file=@{posix_zip}", "https://temp.sh/upload"])
+            if _is_cancelled(res):
+                return False, "已由用户手动停止上传。", []
             url_out = (res.stdout or "").strip().splitlines()[0].strip() if (res.stdout or "").strip() else ""
             if res.returncode == 0 and re.match(r"^https?://temp\.sh/[A-Za-z0-9]+/", url_out, re.IGNORECASE):
                 mirrors.append({"host": "temp.sh", "url": url_out})
@@ -1066,19 +1382,18 @@ def upload_zip_to_external_mirrors(
         except Exception as exc:
             _record_fail("temp.sh", str(exc))
 
-    # 2. filebin.net（6 天有效）
-    if len(mirrors) < max_mirrors:
+    # 2. filebin.net（6 天有效；改用流式 -T 上传，避免 --data-binary 占用整包内存）
+    if len(mirrors) < max_mirrors and not _is_cancelled():
         try:
             bin_id = f"moss-{secrets.token_hex(4)}"
             target_url = f"https://filebin.net/{bin_id}/{zpath.name}"
             res = _run_upload(
                 "filebin.net (6d)",
-                [
-                    curl_bin, "-sS", "--connect-timeout", "20", "--max-time", "300",
-                    "-X", "PUT", "--data-binary", f"@{posix_zip}", "-H", "cid: moss",
-                    target_url,
-                ],
+                "filebin.net",
+                ["-T", posix_zip, "-H", "cid: moss", target_url],
             )
+            if _is_cancelled(res):
+                return False, "已由用户手动停止上传。", []
             raw_out = (res.stdout or "").strip()
             parsed = json.loads(raw_out) if raw_out.startswith("{") else {}
             if res.returncode == 0 and isinstance(parsed, dict) and ("bin" in parsed or "file" in parsed):
@@ -1091,12 +1406,15 @@ def upload_zip_to_external_mirrors(
             _record_fail("filebin.net", str(exc))
 
     # 3. transfer.whalebone.io（transfer.sh 开源兼容镜像）
-    if len(mirrors) < max_mirrors:
+    if len(mirrors) < max_mirrors and not _is_cancelled():
         try:
             res = _run_upload(
                 "transfer.whalebone.io",
-                [curl_bin, "-sS", "--connect-timeout", "20", "--max-time", "300", "-T", posix_zip, f"https://transfer.whalebone.io/{zpath.name}"],
+                "transfer.whalebone.io",
+                ["-T", posix_zip, f"https://transfer.whalebone.io/{zpath.name}"],
             )
+            if _is_cancelled(res):
+                return False, "已由用户手动停止上传。", []
             url_out = (res.stdout or "").strip().splitlines()[0].strip() if (res.stdout or "").strip() else ""
             if res.returncode == 0 and re.match(r"^https?://transfer\.whalebone\.io/[A-Za-z0-9]+/", url_out, re.IGNORECASE):
                 mirrors.append({"host": "transfer.whalebone.io", "url": url_out})
@@ -1112,12 +1430,15 @@ def upload_zip_to_external_mirrors(
             _record_fail("transfer.whalebone.io", str(exc), has_next=(size_mb <= 98.0))
 
     # 4. ul.sto.care / trystocare.com（API 上限 100MB，72 小时有效）
-    if len(mirrors) < max_mirrors and size_mb <= 98.0:
+    if len(mirrors) < max_mirrors and size_mb <= 98.0 and not _is_cancelled():
         try:
             res = _run_upload(
                 "ul.sto.care (72h/100MB)",
-                [curl_bin, "-sS", "--connect-timeout", "20", "--max-time", "300", "-T", posix_zip, f"https://ul.sto.care/{zpath.name}"],
+                "ul.sto.care",
+                ["-T", posix_zip, f"https://ul.sto.care/{zpath.name}"],
             )
+            if _is_cancelled(res):
+                return False, "已由用户手动停止上传。", []
             raw_out = (res.stdout or "").strip()
             parsed = json.loads(raw_out) if raw_out.startswith("{") else {}
             sto_url = str((parsed.get("url", "")) or "").strip()
@@ -1131,12 +1452,15 @@ def upload_zip_to_external_mirrors(
             _record_fail("ul.sto.care", str(exc))
 
     # 5. tmpfiles.org（60 分钟有效，上限 100MB）
-    if len(mirrors) < max_mirrors and size_mb <= 98.0:
+    if len(mirrors) < max_mirrors and size_mb <= 98.0 and not _is_cancelled():
         try:
             res = _run_upload(
                 "tmpfiles.org (1h/100MB)",
-                [curl_bin, "-sS", "--connect-timeout", "20", "--max-time", "300", "-F", f"file=@{posix_zip}", "https://tmpfiles.org/api/v1/upload"],
+                "tmpfiles.org",
+                ["-F", f"file=@{posix_zip}", "https://tmpfiles.org/api/v1/upload"],
             )
+            if _is_cancelled(res):
+                return False, "已由用户手动停止上传。", []
             raw_out = (res.stdout or "").strip()
             parsed = json.loads(raw_out) if raw_out.startswith("{") else {}
             page_url = str(((parsed.get("data") or {}).get("url", "")) or "").strip()
@@ -1148,6 +1472,9 @@ def upload_zip_to_external_mirrors(
                 _record_fail("tmpfiles.org", f"rc={res.returncode} out={raw_out[:140]} err={(res.stderr or '')[:120]}", has_next=False)
         except Exception as exc:
             _record_fail("tmpfiles.org", str(exc), has_next=False)
+
+    if _is_cancelled():
+        return False, "已由用户手动停止上传。", []
 
     if mirrors:
         combined_url = "|".join(m["url"] for m in mirrors)
@@ -1164,8 +1491,13 @@ def upload_external_dataset(
     on_log=None,
     cleanup_zip: bool = True,
     max_mirrors: int = 1,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
-    """打包本地单/多子集图集并按序上传至外链中转站（默认成功 1 站即止），返回 (ok, 直链或报错, 统计详情)。"""
+    """打包本地单/多子集图集并按序上传至外链中转站（默认成功 1 站即止），支持实时取消，返回 (ok, 直链或报错, 统计详情)。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "已由用户手动停止上传。", {}
+
     zip_path, stats = stage_external_dataset_zip(
         raw_params,
         dataset_slug=dataset_slug,
@@ -1178,10 +1510,14 @@ def upload_external_dataset(
             f"| 压缩包 {stats['zip_mb']} MB -> {zip_path}\n"
         )
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已由用户手动停止上传。", stats
         ok, url_or_err, mirrors = upload_zip_to_external_mirrors(
             zip_path,
             on_log=on_log,
             max_mirrors=max_mirrors,
+            cancel_event=cancel_event,
+            on_proc=on_proc,
         )
         stats["mirrors"] = mirrors
         return ok, url_or_err, stats
@@ -1228,6 +1564,121 @@ def _resolve_hf_hub_python() -> str:
     return ""
 
 
+class _NullStream(io.TextIOBase):
+    """Fallback text stream when running under pythonw.exe where stdout/stderr are None."""
+
+    encoding = "utf-8"
+    errors = "ignore"
+
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def isatty(self):
+        return False
+
+    def write(self, s):
+        return len(str(s)) if s is not None else 0
+
+    def writelines(self, lines):
+        return None
+
+    def flush(self):
+        return None
+
+
+@contextlib.contextmanager
+def _ensure_std_streams():
+    """Temporarily replace None stdout/stderr with _NullStream and restore original references on exit."""
+    orig_out = sys.stdout
+    orig_err = sys.stderr
+    try:
+        if sys.stdout is None:
+            sys.stdout = _NullStream()
+        if sys.stderr is None:
+            sys.stderr = _NullStream()
+        yield
+    finally:
+        sys.stdout = orig_out
+        sys.stderr = orig_err
+
+
+def _apply_hf_runtime_env(target_env: dict = None) -> None:
+    """Disable HF progress bars in headless/GUI flows and propagate detected Windows proxy settings to httpx/hf_xet."""
+    env = os.environ if target_env is None else target_env
+    env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    proxy_url = detect_system_proxy_url()
+    if proxy_url:
+        env.setdefault("HTTP_PROXY", proxy_url)
+        env.setdefault("HTTPS_PROXY", proxy_url)
+
+
+def _fetch_hf_username_from_token(hf_token: str) -> str:
+    """使用 HF Access Token 反查对应的账户名，用于仓库框留空时自动拼接 <username>/repo。"""
+    tok = (hf_token or os.environ.get("HF_TOKEN", "") or "").strip()
+    if not tok:
+        return ""
+    try:
+        _apply_hf_runtime_env()
+        with _ensure_std_streams():
+            from huggingface_hub import HfApi
+
+            info = HfApi(token=tok).whoami()
+            if isinstance(info, dict) and str(info.get("name", "")).strip():
+                return str(info["name"]).strip()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    try:
+        req = urllib.request.Request(
+            "https://huggingface.co/api/whoami-v2",
+            headers={"Authorization": f"Bearer {tok}", "User-Agent": "moss-lora-pipeline"},
+        )
+        proxy_url = detect_system_proxy_url()
+        if proxy_url:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+            resp_ctx = opener.open(req, timeout=12)
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=12)
+        with resp_ctx as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            if isinstance(data, dict) and str(data.get("name", "")).strip():
+                return str(data["name"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_hf_repo_and_subdir(
+    repo_id: str,
+    hf_token: str,
+    subdir: str = "",
+    default_subdir: str = "",
+    default_repo_name: str = "moss-lora-datasets",
+) -> tuple:
+    """解析并补全 HF 数据集仓库与子目录：仓库框留空时自动用 Token 查用户名并建默认私有库及子目录。返回 (repo_norm, clean_sub, auto_resolved)。"""
+    repo_norm = normalize_hf_dataset_repo(repo_id)
+    clean_sub = str(subdir or "").strip().strip("/")
+    if repo_norm and "/" in repo_norm:
+        return repo_norm, clean_sub, False
+
+    hf_user = _fetch_hf_username_from_token(hf_token)
+    if not hf_user:
+        return "", clean_sub, False
+
+    if not repo_norm:
+        resolved_repo = f"{hf_user}/{default_repo_name}"
+        if not clean_sub and str(default_subdir or "").strip():
+            clean_sub = sanitize_kaggle_slug(str(default_subdir).strip(), prefix="ds")
+        return resolved_repo, clean_sub, True
+
+    return f"{hf_user}/{repo_norm}", clean_sub, True
+
+
 def upload_dataset_to_hf_repo(
     raw_params: dict,
     repo_id: str,
@@ -1236,17 +1687,29 @@ def upload_dataset_to_hf_repo(
     private: bool = True,
     stage_root: Path = None,
     on_log=None,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
-    """将本地单/多子集图集整理后一键创建并上传至 Hugging Face Private Dataset 永久私有仓库。"""
-    repo_norm = normalize_hf_dataset_repo(repo_id)
-    if not repo_norm or "/" not in repo_norm:
-        return False, "请填写有效的 Hugging Face Dataset 仓库 ID（如 owner/my-dataset）。", {}
+    """将本地单/多子集图集整理后一键创建并上传至 Hugging Face Private Dataset 永久私有仓库（支持仓库框留空自动建库）。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "已由用户手动停止上传。", {}
 
     tok = (hf_token or os.environ.get("HF_TOKEN", "") or "").strip()
     if not tok:
         return False, "上传至 Hugging Face 私有仓库必须提供具备 Write 权限的 Access Token。", {}
 
-    clean_sub = str(subdir or "").strip().strip("/")
+    repo_norm, clean_sub, auto_resolved = resolve_hf_repo_and_subdir(
+        repo_id,
+        tok,
+        subdir=subdir,
+        default_subdir=str(raw_params.get("lora_name", "") or "").strip(),
+    )
+    if not repo_norm or "/" not in repo_norm:
+        return False, "未能解析有效的 Hugging Face 用户名或仓库 ID（请检查 Token 是否有效，或手动填写 用户名/仓库名）。", {}
+    if auto_resolved and on_log:
+        sub_note = f" (子目录: {clean_sub})" if clean_sub else ""
+        on_log(f"[HF 私有仓] 已通过 Token 自动识别账号并分配私有仓库：`{repo_norm}`{sub_note}\n")
+
     safe_slug = sanitize_kaggle_slug(repo_norm.replace("/", "-"), prefix="hf-data")
     root = Path(stage_root) if stage_root else (PROJECT_ROOT / "workspace" / "kaggle_dataset_stage")
     hf_stage_dir = root / f"{safe_slug}_hf_stage"
@@ -1256,6 +1719,8 @@ def upload_dataset_to_hf_repo(
 
     try:
         stats = _populate_dataset_stage_dir(hf_stage_dir, raw_params)
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已由用户手动停止上传。", stats
         if on_log:
             on_log(
                 f"[HF 私有仓] 已整理 {stats['images']} 张图 / {stats['captions']} 份标注 ({stats['total_mb']} MB)，"
@@ -1264,19 +1729,30 @@ def upload_dataset_to_hf_repo(
 
         commit_msg = f"Sync {stats['images']} images from MOSS LoRA Trainer GUI"
         try:
-            from huggingface_hub import HfApi
+            _apply_hf_runtime_env()
+            with _ensure_std_streams():
+                from huggingface_hub import HfApi
 
-            api = HfApi(token=tok)
-            api.create_repo(repo_id=repo_norm, repo_type="dataset", private=bool(private), exist_ok=True)
-            upload_kwargs = {
-                "folder_path": str(hf_stage_dir),
-                "repo_id": repo_norm,
-                "repo_type": "dataset",
-                "commit_message": commit_msg,
-            }
-            if clean_sub:
-                upload_kwargs["path_in_repo"] = clean_sub
-            api.upload_folder(**upload_kwargs)
+                try:
+                    from huggingface_hub.utils import disable_progress_bars
+
+                    disable_progress_bars()
+                except Exception:
+                    pass
+
+                api = HfApi(token=tok)
+                api.create_repo(repo_id=repo_norm, repo_type="dataset", private=bool(private), exist_ok=True)
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "已由用户手动停止上传。", stats
+                upload_kwargs = {
+                    "folder_path": str(hf_stage_dir),
+                    "repo_id": repo_norm,
+                    "repo_type": "dataset",
+                    "commit_message": commit_msg,
+                }
+                if clean_sub:
+                    upload_kwargs["path_in_repo"] = clean_sub
+                api.upload_folder(**upload_kwargs)
         except ImportError:
             py_hf = _resolve_hf_hub_python()
             if not py_hf:
@@ -1299,18 +1775,19 @@ def upload_dataset_to_hf_repo(
             )
             env = _build_kaggle_env()
             env["HF_TOKEN"] = tok
-            res = subprocess.run(
+            _apply_hf_runtime_env(env)
+            rc, out = _stream_subprocess(
                 [py_hf, "-c", helper_code, repo_norm, str(hf_stage_dir), clean_sub, commit_msg, "1" if private else "0"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=600,
+                hf_stage_dir,
+                on_log=None,
                 env=env,
-                creationflags=NO_WINDOW,
+                cancel_event=cancel_event,
+                on_proc=on_proc,
             )
-            if res.returncode != 0 or "HF_UPLOAD_OK" not in (res.stdout or ""):
-                err_txt = (res.stderr or res.stdout or "").strip()[-400:]
+            if rc == -99 or (cancel_event is not None and cancel_event.is_set()):
+                return False, "已由用户手动停止上传。", stats
+            if rc != 0 or "HF_UPLOAD_OK" not in (out or ""):
+                err_txt = (out or "").strip()[-400:]
                 return False, f"Hugging Face 私有仓库上传失败：{err_txt}", stats
 
         if on_log:
@@ -1481,8 +1958,12 @@ def upload_dataset_to_cloudflare_r2(
     stage_root: Path = None,
     on_log=None,
     cleanup_zip: bool = True,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
     """将本地图集打包为 ZIP 并通过 SigV4 预签名 PUT 上传至私有 Cloudflare R2 桶，返回 7 天有效期预签名直拉链接。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "已由用户手动停止上传。", {}
     saved_r2 = read_r2_credentials()
     acct = str(r2_config.get("account_id") or saved_r2.get("account_id") or "").strip()
     ak = str(r2_config.get("access_key_id") or saved_r2.get("access_key_id") or "").strip()
@@ -1521,29 +2002,40 @@ def upload_dataset_to_cloudflare_r2(
 
         curl_bin = shutil.which("curl.exe") or shutil.which("curl") or "curl"
         posix_zip = Path(zip_path).resolve().as_posix()
+        total_bytes = int(Path(zip_path).stat().st_size)
+        proxy_url = detect_system_proxy_url()
+        net_args = _build_curl_net_args(proxy_url)
         if on_log:
+            if proxy_url:
+                on_log(f"[R2 上传] 已自动接入本机系统代理: {proxy_url} (强制 IPv4)\n")
             on_log(f"[R2 上传] 正在上传 {stats['zip_mb']} MB -> r2://{bkt}/{object_key} ...\n")
 
         try:
-            res = subprocess.run(
+            res = _run_curl_upload_with_progress(
                 [
-                    curl_bin, "-sS", "-g",
+                    curl_bin, "-S", "--progress-meter", "-g",
+                    *net_args,
                     "--connect-timeout", "20",
                     "--max-time", "600",
+                    "--speed-limit", "20480",
+                    "--speed-time", "20",
                     "-w", "\n__HTTP_CODE__:%{http_code}",
                     "-X", "PUT",
                     "--upload-file", posix_zip,
                     put_url,
                 ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                label="Cloudflare R2",
+                total_bytes=total_bytes,
+                on_log=on_log,
                 timeout=620,
-                creationflags=NO_WINDOW,
+                cancel_event=cancel_event,
+                on_proc=on_proc,
             )
         except Exception as exc:
             return False, f"Cloudflare R2 PUT 上传异常：{exc}", stats
+
+        if res.returncode == -99 or (cancel_event is not None and cancel_event.is_set()):
+            return False, "已由用户手动停止上传。", stats
 
         raw_out = res.stdout or ""
         http_code = 0
@@ -1913,9 +2405,12 @@ def _push_kaggle_kernel_via_curl(
             json.dump(req_payload, tf, ensure_ascii=False)
             tmp_json_path = Path(tf.name)
 
+        eff_proxy = proxy_cfg or detect_system_proxy_url()
+        net_args = _build_curl_net_args(eff_proxy)
         cmd = [
             curl_exe,
             "-sS",
+            *net_args,
             "--connect-timeout", "20",
             "--max-time", "90",
             "--retry", "2",
@@ -2657,6 +3152,7 @@ def _build_configured_notebook_json(template_ipynb: Path, payload: dict, raw_par
                     "name": item["name"],
                     "path": item["rel_path"],
                     "repeats": item["repeats"],
+                    "loss_weight": item.get("loss_weight", 1.0),
                     "trigger": item["trigger"],
                     "enabled": True,
                 }
@@ -2699,11 +3195,28 @@ def _build_configured_notebook_json(template_ipynb: Path, payload: dict, raw_par
         "SAVE_FORMAT": repr(payload["save_format"]),
         "SUBSETS_JSON": repr(subsets_str),
         "MODEL_VARIANT": repr(payload["variant"]),
+        "VRAM_PRESET": repr(payload.get("vram_preset", "auto")),
         "RESOLUTION": repr(payload["resolution"]),
+        "RESAMPLE": repr(payload.get("resample", "lanczos")),
+        "BACKGROUND": repr(payload.get("background", "white")),
+        "TLORA_MIN_RANK": repr(payload.get("tlora_min_rank", 1)),
+        "TLORA_ALPHA": repr(payload.get("tlora_alpha", 1.0)),
         "BASE_QUANT": repr(payload["base_quant"]),
+        "BASE_PRECISION": repr(payload.get("base_precision", "auto")),
+        "TEXT_DEVICE": repr(payload.get("text_device", "auto")),
         "GPUS": repr(payload["gpus"]),
         "PARALLEL_MODE": repr(payload["parallel"]),
         "SAVE_EVERY": repr(payload["save_every"]),
+        "CAPTION_TEMPLATE": repr(payload.get("caption_template", "auto")),
+        "CAPTION_P_NL": repr(payload.get("caption_p_nl", 0.75)),
+        "CAPTION_VARIANTS": repr(payload.get("caption_variants", 4)),
+        "INT8_COMPUTE": repr(payload.get("int8_compute", False)),
+        "COMPILE_MODE": repr(payload.get("compile_mode", "off")),
+        "STEP_RELEASE": repr(payload.get("step_release", "none")),
+        "SAMPLE_EVERY": repr(payload.get("sample_every", 0)),
+        "SAMPLE_PROMPT": repr(payload.get("sample_prompt", "")),
+        "TEACHER_MODE": repr(payload.get("teacher_mode", "none")),
+        "DISTILL_WEIGHT": repr(payload.get("distill_weight", 0.05)),
         "HF_DATASET_REPO": repr(payload.get("hf_dataset_repo", "")),
         "HF_DATASET_SUBDIR": repr(payload.get("hf_dataset_subdir", "")),
         "HF_DATASET_REVISION": repr(payload.get("hf_dataset_revision", "main")),

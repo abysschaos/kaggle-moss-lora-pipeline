@@ -82,18 +82,19 @@ def build_dataset_tab(parent, app) -> ScrollableFrame:
     tree_wrap = tk.Frame(app.multi_data_frame, bg=c["input_bg"])
     tree_wrap.pack(fill=tk.X, pady=(0, 6))
 
-    cols = ("enabled", "name", "images", "repeats", "trigger", "path")
+    cols = ("enabled", "name", "images", "repeats", "loss_weight", "trigger", "path")
     app.subset_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=5, style="Dark.Treeview")
     for col_id, heading, width in (
-        ("enabled", "启用", 42),
-        ("name", "子集名称", 95),
-        ("images", "图数", 46),
-        ("repeats", "重复", 46),
-        ("trigger", "专属触发词", 130),
-        ("path", "本地文件夹路径", 190),
+        ("enabled", "启用", 40),
+        ("name", "子集名称", 90),
+        ("images", "图数", 44),
+        ("repeats", "重复", 44),
+        ("loss_weight", "Loss权", 52),
+        ("trigger", "专属触发词", 118),
+        ("path", "本地文件夹路径", 172),
     ):
         app.subset_tree.heading(col_id, text=heading)
-        app.subset_tree.column(col_id, width=width, anchor="center" if col_id in ("enabled", "images", "repeats") else "w")
+        app.subset_tree.column(col_id, width=width, anchor="center" if col_id in ("enabled", "images", "repeats", "loss_weight") else "w")
     app.subset_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     app.subset_tree.bind("<Double-1>", lambda _e: app.edit_selected_subset())
 

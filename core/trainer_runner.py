@@ -12,7 +12,27 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 def validate_training_params(raw: dict) -> tuple:
     """校验并清洗基础与进阶训练超参数，返回 (cleaned_dict, error_message_or_none)。"""
     try:
+        algo = str(raw.get("algo", "lora")).strip().lower()
+        if algo not in ("lora", "loha", "lokr", "oft", "tlora"):
+            raise ValueError(f"不支持的适配器算法：{algo}")
         dora = bool(raw.get("dora", False))
+        # 上游 KohakuMossTrainer 强制约束 OFT / T-LoRA 不支持 DoRA，且 OFT 无双矩阵 LoRA+ 分组
+        if algo in ("oft", "tlora"):
+            dora = False
+        in_drop = 0.0 if dora else float(str(raw["input_dropout"]).strip())
+        loraplus_ratio_clean = "1.0" if algo == "oft" else str(raw["loraplus_ratio"]).strip()
+
+        resample = str(raw.get("resample", "lanczos") or "lanczos").strip().lower()
+        if resample not in ("lanczos", "nearest", "bicubic", "bilinear", "box"):
+            raise ValueError(f"不支持的缩放插值：{resample}")
+        background = str(raw.get("background", "white") or "white").strip().lower()
+        if background not in ("white", "gray", "black"):
+            raise ValueError(f"不支持的透明图填充底色：{background}")
+        tlora_min_rank = int(float(str(raw.get("tlora_min_rank", "1")).strip() or "1"))
+        tlora_alpha = float(str(raw.get("tlora_alpha", "1.0")).strip() or "1.0")
+        if tlora_min_rank < 1 or tlora_alpha <= 0.0:
+            raise ValueError("T-LoRA 参数需满足 tlora_min_rank >= 1 且 tlora_alpha > 0")
+
         repeats = int(raw["repeats"])
         epochs = int(raw["epochs"])
         steps = int(raw["steps"])
@@ -27,7 +47,6 @@ def validate_training_params(raw: dict) -> tuple:
         lokr_factor = int(str(raw["lokr_factor"]).strip())
         rank_drop = float(str(raw["rank_dropout"]).strip())
         mod_drop = float(str(raw["module_dropout"]).strip())
-        in_drop = 0.0 if dora else float(str(raw["input_dropout"]).strip())
         warmup_raw = str(raw["warmup_steps"]).strip()
         warmup_steps = -1 if warmup_raw.lower() == "auto" else int(float(warmup_raw))
         weight_decay = float(str(raw["weight_decay"]).strip())
@@ -41,10 +60,6 @@ def validate_training_params(raw: dict) -> tuple:
             ema = ema_num
         text_drop = float(str(raw["text_drop"]).strip())
         seed = int(float(str(raw["seed"]).strip()))
-
-        algo = str(raw.get("algo", "lora")).strip().lower()
-        if algo not in ("lora", "loha", "lokr", "oft", "tlora"):
-            raise ValueError(f"不支持的适配器算法：{algo}")
         optimizer = str(raw.get("optimizer", "adamw")).strip().lower()
         if optimizer not in ("adamw", "adamw16", "adamw8bit_kernel", "muon"):
             raise ValueError(f"不支持的优化器：{optimizer}")
@@ -122,6 +137,11 @@ def validate_training_params(raw: dict) -> tuple:
             "text_drop": text_drop,
             "seed": seed,
             "dora": dora,
+            "loraplus_ratio": loraplus_ratio_clean,
+            "resample": resample,
+            "background": background,
+            "tlora_min_rank": tlora_min_rank,
+            "tlora_alpha": tlora_alpha,
             "caption_template": caption_template,
             "caption_p_nl": caption_p_nl,
             "caption_variants": caption_variants,
@@ -191,6 +211,10 @@ def build_train_command(cleaned: dict, mode_code: str, subsets_manifest_path=Non
         "--sample_every", str(cleaned.get("sample_every", 0)),
         "--teacher_mode", str(cleaned.get("teacher_mode", "none")),
         "--distill_weight", str(cleaned.get("distill_weight", 0.05)),
+        "--resample", str(cleaned.get("resample", "lanczos")),
+        "--background", str(cleaned.get("background", "white")),
+        "--tlora_min_rank", str(cleaned.get("tlora_min_rank", 1)),
+        "--tlora_alpha", str(cleaned.get("tlora_alpha", 1.0)),
     ]
 
     if str(cleaned.get("sample_prompt", "")).strip():

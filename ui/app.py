@@ -2,6 +2,7 @@
 
 import ctypes
 import datetime
+import io
 import json
 import os
 import queue
@@ -157,6 +158,9 @@ class ModernLocalTrainerGUI:
         self._adv_expanded = False
         self._closing = False
         self._cloud_busy = False
+        self._cloud_cancel_event = None
+        self._cloud_active_proc = None
+        self._cloud_proc_lock = threading.Lock()
         self._cloud_poll_job = None
         self._kaggle_cli_info = None
         self._ui_queue = queue.SimpleQueue()
@@ -278,6 +282,10 @@ class ModernLocalTrainerGUI:
         self.var_distill_weight = tk.StringVar(
             value=str(saved_cfg.get("distill_weight", ADVANCED_DEFAULTS["distill_weight"]))
         )
+        self.var_resample = tk.StringVar(value=str(saved_cfg.get("resample", ADVANCED_DEFAULTS["resample"])))
+        self.var_background = tk.StringVar(value=str(saved_cfg.get("background", ADVANCED_DEFAULTS["background"])))
+        self.var_tlora_min_rank = tk.StringVar(value=str(saved_cfg.get("tlora_min_rank", ADVANCED_DEFAULTS["tlora_min_rank"])))
+        self.var_tlora_alpha = tk.StringVar(value=str(saved_cfg.get("tlora_alpha", ADVANCED_DEFAULTS["tlora_alpha"])))
 
         self.var_train_mode = tk.StringVar(value=saved_cfg.get("train_mode", "fresh"))
         self.var_resume_path = tk.StringVar(value=saved_cfg.get("resume_path", ""))
@@ -672,6 +680,10 @@ class ModernLocalTrainerGUI:
             "sample_prompt": self.var_sample_prompt.get().strip(),
             "teacher_mode": self.var_teacher_mode.get(),
             "distill_weight": self.var_distill_weight.get().strip(),
+            "resample": self.var_resample.get().strip() if hasattr(self, "var_resample") else "lanczos",
+            "background": self.var_background.get().strip() if hasattr(self, "var_background") else "white",
+            "tlora_min_rank": self.var_tlora_min_rank.get().strip() if hasattr(self, "var_tlora_min_rank") else "1",
+            "tlora_alpha": self.var_tlora_alpha.get().strip() if hasattr(self, "var_tlora_alpha") else "1.0",
             "train_mode": self.var_train_mode.get(),
             "resume_path": self.var_resume_path.get().strip(),
             "kaggle_username": self.var_kaggle_username.get().strip(),
@@ -702,6 +714,19 @@ class ModernLocalTrainerGUI:
     def on_closing(self):
         """关闭主窗口前保存本机配置，并在训练未停机时弹窗防误触确认强杀。"""
         self.save_local_config()
+        if getattr(self, "_cloud_cancel_event", None) is not None:
+            try:
+                self._cloud_cancel_event.set()
+            except Exception:
+                pass
+        with getattr(self, "_cloud_proc_lock", threading.Lock()):
+            active_cproc = getattr(self, "_cloud_active_proc", None)
+        if active_cproc is not None:
+            try:
+                force_kill_process_tree(active_cproc.pid)
+                active_cproc.kill()
+            except Exception:
+                pass
         if self._cloud_poll_job is not None:
             try:
                 self.root.after_cancel(self._cloud_poll_job)
@@ -747,14 +772,56 @@ class ModernLocalTrainerGUI:
         """根据 Algo=LoKr、DoRA 开启、Timestep=uniform 及显存档位动态显示或锁定对应控件。"""
         try:
             algo = (self.var_algo.get() or "lora").strip().lower()
+            if algo in ("oft", "tlora"):
+                if bool(self.var_dora.get()):
+                    self.var_dora.set(False)
+                if hasattr(self, "tgl_dora"):
+                    self.tgl_dora.set_disabled(True, "DoRA：OFT/T-LoRA不支持")
+            elif hasattr(self, "tgl_dora"):
+                self.tgl_dora.set_disabled(False)
+
+            if algo == "oft":
+                if hasattr(self, "var_loraplus_ratio") and str(self.var_loraplus_ratio.get() or "1.0").strip() != "1.0":
+                    self.var_loraplus_ratio.set("1.0")
+                if hasattr(self, "cb_loraplus"):
+                    self.cb_loraplus.config(state="disabled")
+            elif hasattr(self, "cb_loraplus"):
+                self.cb_loraplus.config(state="normal")
+
             dora = bool(self.var_dora.get())
             ts_mode = (self.var_timestep.get() or "moss").strip().lower()
+
+            if hasattr(self, "var_caption_template") and hasattr(self, "ent_caption_p_nl") and hasattr(self, "ent_caption_variants"):
+                cap_tpl = (self.var_caption_template.get() or "auto").strip().lower()
+                has_jsonl_hint = True
+                if cap_tpl == "auto":
+                    if getattr(self, "var_multi_subset", None) and self.var_multi_subset.get():
+                        active_dirs = [
+                            Path(str(s.get("path", "")).strip())
+                            for s in (getattr(self, "subsets", None) or [])
+                            if isinstance(s, dict) and s.get("enabled", True) and str(s.get("path", "")).strip()
+                        ]
+                        valid_dirs = [d for d in active_dirs if d.is_dir()]
+                        if valid_dirs:
+                            has_jsonl_hint = any((d / "train.jsonl").is_file() for d in valid_dirs)
+                    else:
+                        d_str = self.var_data_dir.get().strip() if hasattr(self, "var_data_dir") else ""
+                        if d_str and Path(d_str).is_dir():
+                            has_jsonl_hint = (Path(d_str) / "train.jsonl").is_file()
+                cap_state = "disabled" if (cap_tpl == "nl" or (cap_tpl == "auto" and not has_jsonl_hint)) else "normal"
+                self.ent_caption_p_nl.config(state=cap_state)
+                self.ent_caption_variants.config(state=cap_state)
 
             if hasattr(self, "lokr_row"):
                 if algo == "lokr":
                     self.lokr_row.pack(fill=tk.X, pady=(0, 4), before=self.reg_row)
                 else:
                     self.lokr_row.pack_forget()
+            if hasattr(self, "tlora_row"):
+                if algo == "tlora":
+                    self.tlora_row.pack(fill=tk.X, pady=(0, 4), before=self.reg_row)
+                else:
+                    self.tlora_row.pack_forget()
 
             if hasattr(self, "cb_input_dropout") and hasattr(self, "lbl_dora_drop_lock"):
                 if dora:
@@ -866,6 +933,14 @@ class ModernLocalTrainerGUI:
             self.var_sample_prompt.set(ADVANCED_DEFAULTS["sample_prompt"])
             self.var_teacher_mode.set(ADVANCED_DEFAULTS["teacher_mode"])
             self.var_distill_weight.set(ADVANCED_DEFAULTS["distill_weight"])
+        if hasattr(self, "var_resample"):
+            self.var_resample.set(ADVANCED_DEFAULTS["resample"])
+        if hasattr(self, "var_background"):
+            self.var_background.set(ADVANCED_DEFAULTS["background"])
+        if hasattr(self, "var_tlora_min_rank"):
+            self.var_tlora_min_rank.set(ADVANCED_DEFAULTS["tlora_min_rank"])
+        if hasattr(self, "var_tlora_alpha"):
+            self.var_tlora_alpha.set(ADVANCED_DEFAULTS["tlora_alpha"])
 
     def highlight_active_preset(self, preset_id: str):
         """高亮当前激活的黄金预设按钮，并恢复其余预设的基准暗色外观。"""
@@ -923,6 +998,14 @@ class ModernLocalTrainerGUI:
             "weight_decay": self.var_weight_decay,
             "timestep": self.var_timestep,
         }
+        if hasattr(self, "var_resample"):
+            var_map["resample"] = self.var_resample
+        if hasattr(self, "var_background"):
+            var_map["background"] = self.var_background
+        if hasattr(self, "var_tlora_min_rank"):
+            var_map["tlora_min_rank"] = self.var_tlora_min_rank
+        if hasattr(self, "var_tlora_alpha"):
+            var_map["tlora_alpha"] = self.var_tlora_alpha
         for key, val in resolved_vals.items():
             if key == "lora_name" and cur_lora_name not in DEFAULT_PLACEHOLDER_LORA_NAMES:
                 continue
@@ -1338,6 +1421,7 @@ class ModernLocalTrainerGUI:
         for idx, sub in enumerate(self.subsets):
             cnt = count_images_in_dir(sub.get("path", ""))
             en_flag = "✅" if sub.get("enabled", True) else "⏸️"
+            lw_txt = f"{float(sub.get('loss_weight', 1.0) or 1.0):.2f}".rstrip("0").rstrip(".") or "1"
             self.subset_tree.insert(
                 "", tk.END, iid=str(idx),
                 values=(
@@ -1345,6 +1429,7 @@ class ModernLocalTrainerGUI:
                     sub.get("name", f"subset_{idx+1}"),
                     cnt,
                     sub.get("repeats", 1),
+                    lw_txt,
                     sub.get("trigger", ""),
                     sub.get("path", ""),
                 ),
@@ -1360,6 +1445,7 @@ class ModernLocalTrainerGUI:
             "name": f"subset_{len(self.subsets) + 1}",
             "path": "",
             "repeats": 4,
+            "loss_weight": 1.0,
             "trigger": "",
             "enabled": True,
         }
@@ -1369,7 +1455,7 @@ class ModernLocalTrainerGUI:
         dlg.configure(bg=self.card_bg)
         dlg.transient(self.root)
         dlg.grab_set()
-        dlg.geometry("540x265")
+        dlg.geometry("540x305")
         icon_path = PROJECT_ROOT / "assets" / "moss_trainer.ico"
         if icon_path.exists():
             try:
@@ -1381,6 +1467,7 @@ class ModernLocalTrainerGUI:
         v_name = tk.StringVar(value=str(existing.get("name", "")))
         v_path = tk.StringVar(value=str(existing.get("path", "")))
         v_rep = tk.StringVar(value=str(existing.get("repeats", 4)))
+        v_lw = tk.StringVar(value=str(existing.get("loss_weight", 1.0)))
         v_trig = tk.StringVar(value=str(existing.get("trigger", "")))
         v_en = tk.BooleanVar(value=bool(existing.get("enabled", True)))
 
@@ -1401,25 +1488,32 @@ class ModernLocalTrainerGUI:
         tk.Label(body, text="独立重复次数 (Repeats):", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=2, column=0, sticky="w", pady=4)
         tk.Entry(body, textvariable=v_rep, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT, width=10).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=4)
 
-        tk.Label(body, text="专属触发词 (可选前置):", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=3, column=0, sticky="w", pady=4)
-        tk.Entry(body, textvariable=v_trig, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
+        tk.Label(body, text="Loss 梯度权重 (1.0=标准, 0.3=降权正则):", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=3, column=0, sticky="w", pady=4)
+        tk.Entry(body, textvariable=v_lw, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT, width=10).grid(row=3, column=1, sticky="w", padx=(8, 0), pady=4)
+
+        tk.Label(body, text="专属触发词 (可选前置):", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=4, column=0, sticky="w", pady=4)
+        tk.Entry(body, textvariable=v_trig, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=4, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
 
         ToggleButton(
             body, variable=v_en,
             text_on="已启用此子集参与训练", text_off="此子集已暂停（不参与训练）",
             on_bg=self.accent_green, off_fg=self.accent_green, font_size=9,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=6)
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=6)
 
         def _save():
             try:
                 rep_val = max(1, int(v_rep.get().strip()))
+                lw_val = round(float(v_lw.get().strip() or "1.0"), 3)
+                if not (0.05 <= lw_val <= 5.0):
+                    raise ValueError("loss_weight out of range")
             except Exception:
-                messagebox.showerror("格式错误", "Repeats 必须为 >= 1 的整数", parent=dlg)
+                messagebox.showerror("格式错误", "Repeats 需为 >=1 的整数，Loss 权重需在 [0.05, 5.0] 之间", parent=dlg)
                 return
             entry = {
                 "name": v_name.get().strip() or f"subset_{len(self.subsets)+1}",
                 "path": v_path.get().strip(),
                 "repeats": rep_val,
+                "loss_weight": lw_val,
                 "trigger": v_trig.get().strip(),
                 "enabled": bool(v_en.get()),
             }
@@ -1433,7 +1527,7 @@ class ModernLocalTrainerGUI:
             dlg.destroy()
 
         btn_row = tk.Frame(body, bg=self.card_bg)
-        btn_row.grid(row=5, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        btn_row.grid(row=6, column=0, columnspan=3, sticky="e", pady=(8, 0))
         FlatButton(btn_row, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=4, command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
         FlatButton(btn_row, text="保存子集", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=14, pady=4, command=_save).pack(side=tk.LEFT)
 
@@ -2037,25 +2131,30 @@ class ModernLocalTrainerGUI:
             return 540
 
     def _validate_hf_repo_ui(self, require_token: bool = False):
-        """校验并规范化 Hugging Face 数据集仓库输入，返回 (repo_id, subdir, token) 或 None。"""
+        """校验并规范化 Hugging Face 数据集仓库输入；自动上传模式下支持仓库留空（按 Token 自动建库）。返回 (repo_id, subdir, token) 或 None。"""
         repo = normalize_hf_dataset_repo(self.var_hf_dataset_repo.get())
+        subdir = self.var_hf_dataset_subdir.get().strip().strip("/")
+        token = self.var_hf_token.get().strip()
+        if require_token:
+            if not token:
+                messagebox.showwarning(
+                    "缺少 HF Write Token",
+                    "自动创建并上传至 Hugging Face 私有仓库需要填写具备 Write 权限的 HF Access Token！\n"
+                    "（填好 Token 后上方 HF 仓库框可留空自动创建；若图集已提前传好，请取消勾选下方【开炼前自动上传】Toggle 开关。）",
+                )
+                return None
+            if repo != self.var_hf_dataset_repo.get().strip() and "/" in repo:
+                self.var_hf_dataset_repo.set(repo)
+            return repo, subdir, token
+
         if not repo or "/" not in repo:
             messagebox.showwarning(
                 "缺少 Hugging Face 数据集仓库",
-                "请填写有效的 Hugging Face Dataset 仓库 ID 或链接：\n"
+                "仅直拉已有 HF 仓库模式下，请填写有效的 Hugging Face Dataset 仓库 ID 或链接：\n"
                 "例如 `owner/my-dataset` 或 `https://huggingface.co/datasets/owner/my-dataset`。",
             )
             return None
         self.var_hf_dataset_repo.set(repo)
-        subdir = self.var_hf_dataset_subdir.get().strip().strip("/")
-        token = self.var_hf_token.get().strip()
-        if require_token and not token:
-            messagebox.showwarning(
-                "缺少 HF Write Token",
-                "自动创建并上传至 Hugging Face 私有仓库需要填写具备 Write 权限的 HF Access Token！\n"
-                "（若图集已提前传好，请取消勾选下方【开炼前自动上传】Toggle 开关。）",
-            )
-            return None
         return repo, subdir, token
 
     def _cloud_opts(self) -> dict:
@@ -2163,14 +2262,58 @@ class ModernLocalTrainerGUI:
                 btn.config(state=state)
             except Exception:
                 pass
+        stop_btn = getattr(self, "btn_cloud_stop_upload", None)
+        if stop_btn is not None:
+            try:
+                stop_btn.config(state=tk.NORMAL if busy else tk.DISABLED)
+            except Exception:
+                pass
         if not busy:
             self._sync_cloud_source_buttons()
+
+    def _register_cloud_proc(self, proc):
+        with getattr(self, "_cloud_proc_lock", threading.Lock()):
+            self._cloud_active_proc = proc
+
+    def _is_cloud_cancelled(self) -> bool:
+        ev = getattr(self, "_cloud_cancel_event", None)
+        return bool(ev is not None and ev.is_set())
+
+    def cloud_stop_active_upload(self):
+        """一键中止当前正在执行的图集上传（强杀 curl/kaggle 进程）并阻止后续顺延或推任务。"""
+        if not getattr(self, "_cloud_busy", False):
+            return
+        ev = getattr(self, "_cloud_cancel_event", None)
+        if ev is not None:
+            ev.set()
+        with getattr(self, "_cloud_proc_lock", threading.Lock()):
+            proc = getattr(self, "_cloud_active_proc", None)
+            self._cloud_active_proc = None
+        if proc is not None:
+            try:
+                force_kill_process_tree(proc.pid)
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        stop_btn = getattr(self, "btn_cloud_stop_upload", None)
+        if stop_btn is not None:
+            try:
+                stop_btn.config(state=tk.DISABLED)
+            except Exception:
+                pass
+        self.monitor.log("\n🛑 [手动停止] 已中止当前上传进程并取消后续云端部署步骤。\n")
+        self.var_cloud_job_status.set("🟡 已手动停止当前上传")
 
     def _run_cloud_worker(self, start_status: str, fn):
         """在后台守护线程安全执行云端耗时操作并防重入，所有 UI 更新均经由 _enqueue_ui 回流主线程。"""
         if self._cloud_busy:
             messagebox.showinfo("云端操作进行中", "当前已有云端任务正在上传、推送或拉取中，请等待右侧日志提示完成。")
             return
+        self._cloud_cancel_event = threading.Event()
+        self._register_cloud_proc(None)
         self._set_cloud_busy(True)
         if start_status:
             self.var_cloud_job_status.set(start_status)
@@ -2179,10 +2322,12 @@ class ModernLocalTrainerGUI:
             try:
                 fn()
             except Exception as err:
-                self._enqueue_ui(lambda e=err: self.monitor.log(f"❌ [云端操作异常] {e}\n"))
-                self._enqueue_ui(lambda e=err: self.var_cloud_job_status.set(f"🔴 云端操作失败: {e}"))
-                self._enqueue_ui(lambda e=err: messagebox.showerror("云端操作异常", str(e)))
+                if not self._is_cloud_cancelled():
+                    self._enqueue_ui(lambda e=err: self.monitor.log(f"❌ [云端操作异常] {e}\n"))
+                    self._enqueue_ui(lambda e=err: self.var_cloud_job_status.set(f"🔴 云端操作失败: {e}"))
+                    self._enqueue_ui(lambda e=err: messagebox.showerror("云端操作异常", str(e)))
             finally:
+                self._register_cloud_proc(None)
                 self._enqueue_ui(lambda: self._set_cloud_busy(False))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -2359,7 +2504,13 @@ class ModernLocalTrainerGUI:
     def _upload_external_step(self, raw_params: dict, ds_slug: str, log_cb) -> tuple:
         """打包本地图集并按序上传至 5 站候选外链（成功 1 站即止，失败自动顺延），成功后回填直链并持久化配置。"""
         log_cb("\n[云端流水线 · 外链中转] 正在打包本地图集并按序上传候选外链站（成功 1 站即止）...\n")
-        ok, url_or_err, stats = upload_external_dataset(raw_params, dataset_slug=ds_slug, on_log=log_cb)
+        ok, url_or_err, stats = upload_external_dataset(
+            raw_params,
+            dataset_slug=ds_slug,
+            on_log=log_cb,
+            cancel_event=self._cloud_cancel_event,
+            on_proc=self._register_cloud_proc,
+        )
         if ok:
             def _save_url():
                 self.var_external_dataset_url.set(url_or_err)
@@ -2372,7 +2523,14 @@ class ModernLocalTrainerGUI:
     def _upload_r2_step(self, raw_params: dict, r2_cfg: dict, ds_slug: str, log_cb) -> tuple:
         """打包本地图集并上传至私有 Cloudflare R2 桶，成功后在 UI 线程回填 7 天预签名直链。"""
         log_cb("\n[云端流水线 · Cloudflare R2] 正在打包本地图集并上传至 R2 私有存储桶...\n")
-        ok, url_or_err, stats = upload_dataset_to_cloudflare_r2(raw_params, r2_cfg, dataset_slug=ds_slug, on_log=log_cb)
+        ok, url_or_err, stats = upload_dataset_to_cloudflare_r2(
+            raw_params,
+            r2_cfg,
+            dataset_slug=ds_slug,
+            on_log=log_cb,
+            cancel_event=self._cloud_cancel_event,
+            on_proc=self._register_cloud_proc,
+        )
         if ok:
             def _save_r2_url():
                 self.var_r2_dataset_url.set(url_or_err)
@@ -2383,8 +2541,9 @@ class ModernLocalTrainerGUI:
         return ok, url_or_err, stats
 
     def _upload_hf_step(self, raw_params: dict, repo_id: str, hf_token: str, subdir: str, log_cb) -> tuple:
-        """创建或更新 Hugging Face Private Dataset 永久私有仓库。"""
-        log_cb(f"\n[云端流水线 · HF 私有仓库] 正在创建并上传至私有数据集 {repo_id}...\n")
+        """创建或更新 Hugging Face Private Dataset 永久私有仓库（支持仓库框留空自动建库）。"""
+        repo_hint = repo_id or "<按Token自动创建私有库>"
+        log_cb(f"\n[云端流水线 · HF 私有仓库] 正在创建并上传至私有数据集 {repo_hint}...\n")
         ok, repo_or_err, stats = upload_dataset_to_hf_repo(
             raw_params,
             repo_id=repo_id,
@@ -2392,11 +2551,20 @@ class ModernLocalTrainerGUI:
             subdir=subdir,
             private=True,
             on_log=log_cb,
+            cancel_event=self._cloud_cancel_event,
+            on_proc=self._register_cloud_proc,
         )
         if ok:
-            self._enqueue_ui(lambda r=repo_or_err: self.var_hf_dataset_repo.set(r))
-            self._enqueue_ui(self.save_local_config)
-            self._enqueue_ui(self.refresh_cloud_sync_summary)
+            resolved_sub = str((stats or {}).get("subdir", "") or "").strip().strip("/")
+
+            def _save_hf_fields(r=repo_or_err, sub=resolved_sub):
+                self.var_hf_dataset_repo.set(r)
+                if sub and not self.var_hf_dataset_subdir.get().strip():
+                    self.var_hf_dataset_subdir.set(sub)
+                self.save_local_config()
+                self.refresh_cloud_sync_summary()
+
+            self._enqueue_ui(_save_hf_fields)
         return ok, repo_or_err, stats
 
     def cloud_upload_dataset_only(self):
@@ -2434,6 +2602,8 @@ class ModernLocalTrainerGUI:
                             f"同步至 Hugging Face Private 数据集仓库：\n\nhttps://huggingface.co/datasets/{r}",
                         )
                     )
+                elif self._is_cloud_cancelled():
+                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
                 else:
                     self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传至 HF 私有仓库失败，请查看控制台报错"))
                     self._enqueue_ui(lambda m=repo_or_err: messagebox.showerror("HF 私有仓上传失败", m))
@@ -2472,6 +2642,8 @@ class ModernLocalTrainerGUI:
                             f"已自动回填 7 天有效预签名直链至面板！",
                         )
                     )
+                elif self._is_cloud_cancelled():
+                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
                 else:
                     self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传至 Cloudflare R2 失败，请查看控制台报错"))
                     self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("Cloudflare R2 上传失败", m))
@@ -2509,6 +2681,8 @@ class ModernLocalTrainerGUI:
                             f"并已成功上传{hd}：\n\n{u}",
                         )
                     )
+                elif self._is_cloud_cancelled():
+                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
                 else:
                     self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 外链图集上传失败，请查看控制台报错"))
                     self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("外链上传失败", m))
@@ -2537,10 +2711,14 @@ class ModernLocalTrainerGUI:
                 version_notes=f"MOSS-Image GUI sync ({stats['images']} images)",
                 cli_info=self._kaggle_cli_info,
                 on_log=log_cb,
+                cancel_event=self._cloud_cancel_event,
+                on_proc=self._register_cloud_proc,
             )
             if ok:
                 self._enqueue_ui(lambda m=msg: self.var_cloud_job_status.set(f"✅ {m}（下一步可点【2️⃣ 仅推送参数开炼】）"))
                 self._enqueue_ui(lambda m=msg: messagebox.showinfo("图集上传成功", f"{m}\n\n共打包 {stats['images']} 张图 / {stats['captions']} 份标注。"))
+            elif self._is_cloud_cancelled():
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
             else:
                 self._enqueue_ui(lambda m=msg: self.var_cloud_job_status.set("🔴 图集上传失败，请查看控制台报错"))
                 self._enqueue_ui(lambda m=msg: messagebox.showerror("图集上传失败", m))
@@ -2790,15 +2968,23 @@ class ModernLocalTrainerGUI:
             hf_repo_target, hf_sub_target, hf_tok_target = ctx["hf_check"]
             sub_hint = f" (子目录: {hf_sub_target})" if hf_sub_target else ""
             if ctx["hf_auto_up"]:
-                log_cb(f"\n{'='*70}\n🤗 [一键 HF 私有仓库流水线] 1/2 创建并同步图集至私有仓 `{hf_repo_target}`{sub_hint}\n")
+                repo_disp = hf_repo_target or "<按Token自动创建私有库>"
+                log_cb(f"\n{'='*70}\n🤗 [一键 HF 私有仓库流水线] 1/2 创建并同步图集至私有仓 `{repo_disp}`{sub_hint}\n")
                 ok_hf, repo_or_err, hf_stats = self._upload_hf_step(
                     raw_params, hf_repo_target, hf_tok_target, hf_sub_target, log_cb
                 )
                 if not ok_hf:
-                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传 HF 私有仓失败，已中止推送"))
-                    self._enqueue_ui(lambda m=repo_or_err: messagebox.showerror("HF 私有仓上传失败", m))
+                    if self._is_cloud_cancelled():
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                    else:
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传 HF 私有仓失败，已中止推送"))
+                        self._enqueue_ui(lambda m=repo_or_err: messagebox.showerror("HF 私有仓上传失败", m))
                     return False, {}
                 cloud_opts["hf_dataset_repo"] = repo_or_err
+                resolved_sub = str((hf_stats or {}).get("subdir", hf_sub_target) or "").strip().strip("/")
+                if resolved_sub:
+                    cloud_opts["hf_dataset_subdir"] = resolved_sub
+                sub_hint = f" (子目录: {resolved_sub})" if resolved_sub else ""
                 summary_txt = f"已将 {hf_stats['images']} 张图同步至 Hugging Face Private 仓库 `{repo_or_err}`{sub_hint}，\n并跳过 Kaggle Dataset 审核推入云端！"
             else:
                 summary_txt = f"已跳过本地上传，并配置容器开机直拉 Hugging Face `{hf_repo_target}`{sub_hint}！"
@@ -2816,8 +3002,11 @@ class ModernLocalTrainerGUI:
                 log_cb(f"\n{'='*70}\n☁️ [一键 R2 私有存储流水线] 1/2 打包图集并上传至 Cloudflare R2 私有桶\n")
                 ok_r2, url_or_err, r2_stats = self._upload_r2_step(raw_params, ctx["r2_cfg"], ds_slug, log_cb)
                 if not ok_r2:
-                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传至 Cloudflare R2 失败，已中止推送"))
-                    self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("R2 上传失败", m))
+                    if self._is_cloud_cancelled():
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                    else:
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传至 Cloudflare R2 失败，已中止推送"))
+                        self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("R2 上传失败", m))
                     return False, {}
                 cloud_opts["dataset_url"] = url_or_err
             summary_txt = (
@@ -2839,8 +3028,11 @@ class ModernLocalTrainerGUI:
                 log_cb(f"\n{'='*70}\n🔗 [一键外链直拉流水线] 1/2 打包图集并按序上传候选外链（成功 1 站即止，免 Kaggle 审核）\n")
                 ok_ext, url_or_err, ext_stats = self._upload_external_step(raw_params, ds_slug, log_cb)
                 if not ok_ext:
-                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 第一步上传外链失败，已中止推送"))
-                    self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("外链上传失败", m))
+                    if self._is_cloud_cancelled():
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                    else:
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 第一步上传外链失败，已中止推送"))
+                        self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("外链上传失败", m))
                     return False, {}
                 cloud_opts["dataset_url"] = url_or_err
             url_parts = [u.strip() for u in cloud_opts.get("dataset_url", "").split("|") if u.strip()]
@@ -2880,10 +3072,15 @@ class ModernLocalTrainerGUI:
             version_notes=f"Auto-sync {stats['images']} imgs from GUI",
             cli_info=self._kaggle_cli_info,
             on_log=log_cb,
+            cancel_event=self._cloud_cancel_event,
+            on_proc=self._register_cloud_proc,
         )
         if not ok_ds:
-            self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 第一步上传图集失败，已中止推送"))
-            self._enqueue_ui(lambda m=msg_ds: messagebox.showerror("上传图集失败", m))
+            if self._is_cloud_cancelled():
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+            else:
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 第一步上传图集失败，已中止推送"))
+                self._enqueue_ui(lambda m=msg_ds: messagebox.showerror("上传图集失败", m))
             return False, {}
         return True, {
             "src_note": f"📦 挂载 Kaggle 图集: {ds_id}",
@@ -3447,7 +3644,8 @@ class ModernLocalTrainerGUI:
             self.var_caption_template, self.var_caption_p_nl, self.var_caption_variants,
             self.var_int8_compute, self.var_compile_mode, self.var_step_release,
             self.var_sample_every, self.var_sample_prompt,
-            self.var_teacher_mode, self.var_distill_weight,
+            self.var_teacher_mode, self.var_distill_weight, self.var_resample,
+            self.var_background, self.var_tlora_min_rank, self.var_tlora_alpha,
             self.var_train_mode, self.var_resume_path,
             self.var_kaggle_username, self.var_kaggle_dataset_slug, self.var_kaggle_kernel_slug,
             self.var_kaggle_accelerator, self.var_kaggle_variant, self.var_kaggle_base_quant,
@@ -3768,6 +3966,14 @@ class ModernLocalTrainerGUI:
             self.var_sample_prompt.set(str(clean_cfg.get("sample_prompt", ADVANCED_DEFAULTS["sample_prompt"])))
             self.var_teacher_mode.set(str(clean_cfg.get("teacher_mode", ADVANCED_DEFAULTS["teacher_mode"])))
             self.var_distill_weight.set(str(clean_cfg.get("distill_weight", ADVANCED_DEFAULTS["distill_weight"])))
+            if hasattr(self, "var_resample"):
+                self.var_resample.set(str(clean_cfg.get("resample", ADVANCED_DEFAULTS["resample"])))
+            if hasattr(self, "var_background"):
+                self.var_background.set(str(clean_cfg.get("background", ADVANCED_DEFAULTS["background"])))
+            if hasattr(self, "var_tlora_min_rank"):
+                self.var_tlora_min_rank.set(str(clean_cfg.get("tlora_min_rank", ADVANCED_DEFAULTS["tlora_min_rank"])))
+            if hasattr(self, "var_tlora_alpha"):
+                self.var_tlora_alpha.set(str(clean_cfg.get("tlora_alpha", ADVANCED_DEFAULTS["tlora_alpha"])))
 
             self.var_train_mode.set(clean_cfg.get("train_mode", "fresh"))
             self.var_resume_path.set(clean_cfg.get("resume_path", ""))
@@ -4417,8 +4623,40 @@ class ModernLocalTrainerGUI:
             messagebox.showerror("打开失败", str(err))
 
 
+class _NullStdStream(io.TextIOBase):
+    """Fallback text stream when run_gui() is invoked under pythonw.exe without a console."""
+
+    encoding = "utf-8"
+    errors = "ignore"
+
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def isatty(self):
+        return False
+
+    def write(self, s):
+        return len(str(s)) if s is not None else 0
+
+    def writelines(self, lines):
+        return None
+
+    def flush(self):
+        return None
+
+
 def run_gui():
     """启动桌面 GUI 控制台并记录未捕获崩溃日志到 workspace/gui_crash.log。"""
+    was_windowless = sys.stdout is None and sys.stderr is None
+    if sys.stdout is None:
+        sys.stdout = _NullStdStream()
+    if sys.stderr is None:
+        sys.stderr = _NullStdStream()
+    if was_windowless:
+        os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     _configure_windows_shell_ui()
     try:
         root = tk.Tk()

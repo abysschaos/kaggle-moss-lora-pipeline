@@ -49,7 +49,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.9.0"
+    return "1.9.1"
 
 
 APP_VERSION = _load_app_version()
@@ -441,6 +441,75 @@ def apply_compatibility_patches(trainer_dir: Path):
         except Exception as e:
             print(f" Warning patching entry.py for EMA export: {e}")
 
+    # 6. 为 loader/decode.py 注入 nearest 最邻近插值支持（像素/硬边 LoRA 防糊边且避开 reducing_gap 参数报错）
+    decode_file = trainer_dir / "src" / "kohakumoss_data" / "loader" / "decode.py"
+    if decode_file.exists():
+        try:
+            d_content = decode_file.read_text(encoding="utf-8")
+            if "MOSS_PIPELINE_PATCH_NEAREST_RESAMPLE" not in d_content:
+                d_new = d_content
+                target_map = '    "box": Image.Resampling.BOX,\n}'
+                repl_map = (
+                    '    "box": Image.Resampling.BOX,\n'
+                    '    "nearest": Image.Resampling.NEAREST,\n'
+                    '}  # [MOSS_PIPELINE_PATCH_NEAREST_RESAMPLE]'
+                )
+                target_resize = "img = img.resize((tw, th), self.resample, reducing_gap=3.0)"
+                repl_resize = (
+                    "img = img.resize((tw, th), self.resample, "
+                    "**({} if self.resample == Image.Resampling.NEAREST else {\"reducing_gap\": 3.0}))"
+                )
+                if target_map in d_new and target_resize in d_new:
+                    d_new = d_new.replace(target_map, repl_map, 1).replace(target_resize, repl_resize, 1)
+                    compile(d_new, str(decode_file), "exec")
+                    decode_file.write_text(d_new, encoding="utf-8")
+                    print(" [OK] Injected nearest-neighbor RESAMPLE support into loader/decode.py.")
+        except Exception as e:
+            print(f" Warning patching decode.py for nearest resample: {e}")
+
+    # 7. 为 caption/template.py 注入 NaturalTemplate.p_short 支持，激活 train.jsonl 中 "short" 短句字段
+    tpl_file = trainer_dir / "src" / "kohakumoss_data" / "caption" / "template.py"
+    if tpl_file.exists():
+        try:
+            t_content = tpl_file.read_text(encoding="utf-8")
+            if "MOSS_PIPELINE_PATCH_JSONL_SHORT_NL" not in t_content:
+                target_nl = (
+                    '    def __init__(self, keep: tuple[str, ...] = (), fallback: dict | None = None):\n'
+                    '        self.keep = tuple(keep)\n'
+                    '        self.fallback = build(fallback or {"template": "tags"}, CAPTIONS, "template")\n\n'
+                    '    def render(self, row: CatalogRow, rng: np.random.Generator) -> str:\n'
+                    '        if not row.caption_nl:\n'
+                    '            return self.fallback.render(row, rng)\n'
+                    '        head = _keep_values(row, self.keep)\n'
+                    '        lead = (", ".join(head) + ". ") if head else ""\n'
+                    '        return lead + row.caption_nl'
+                )
+                repl_nl = (
+                    '    def __init__(self, keep: tuple[str, ...] = (), fallback: dict | None = None, p_short: float = 0.0):\n'
+                    '        # [MOSS_PIPELINE_PATCH_JSONL_SHORT_NL]\n'
+                    '        self.keep = tuple(keep)\n'
+                    '        self.fallback = build(fallback or {"template": "tags"}, CAPTIONS, "template")\n'
+                    '        self.p_short = max(0.0, min(1.0, float(p_short)))\n\n'
+                    '    def render(self, row: CatalogRow, rng: np.random.Generator) -> str:\n'
+                    '        if not row.caption_nl:\n'
+                    '            return self.fallback.render(row, rng)\n'
+                    '        text = row.caption_nl\n'
+                    '        if self.p_short > 0.0 and isinstance(getattr(row, "json", None), dict):\n'
+                    '            short_val = str(row.json.get("short") or "").strip()\n'
+                    '            if short_val and short_val != text and rng.random() < self.p_short:\n'
+                    '                text = short_val\n'
+                    '        head = _keep_values(row, self.keep)\n'
+                    '        lead = (", ".join(head) + ". ") if head else ""\n'
+                    '        return lead + text'
+                )
+                if target_nl in t_content:
+                    t_new = t_content.replace(target_nl, repl_nl, 1)
+                    compile(t_new, str(tpl_file), "exec")
+                    tpl_file.write_text(t_new, encoding="utf-8")
+                    print(" [OK] Injected JSONL 'short' sampling support into caption/template.py.")
+        except Exception as e:
+            print(f" Warning patching template.py for JSONL short: {e}")
+
 
 def inspect_safetensors_lora(sf_path: Path) -> dict:
     """秒级解析 .safetensors 文件头，提取 Rank(Dim)、Alpha、算法、LoKr 因子、Norms、DoRA、步数与键数量（零显存占用）。"""
@@ -535,6 +604,10 @@ def inspect_safetensors_lora(sf_path: Path) -> dict:
                 info["algo"] = "loha"
             elif any(".lokr_w" in k for k in tensor_keys):
                 info["algo"] = "lokr"
+            elif any(".oft_blocks" in k for k in tensor_keys):
+                info["algo"] = "oft"
+            elif any(".p_layer." in k or ".q_layer." in k or k.endswith(".lambda_layer") for k in tensor_keys):
+                info["algo"] = "tlora"
 
         if info["algo"] == "lokr":
             if info["lokr_full_matrix"] is None:
@@ -550,9 +623,19 @@ def inspect_safetensors_lora(sf_path: Path) -> dict:
 
         if info["rank"] is None:
             for k in tensor_keys:
-                if k.endswith(".lora_down.weight") or k.endswith(".hada_w1_b") or k.endswith(".lokr_w2_b"):
+                if k.endswith(".lora_down.weight") or k.endswith(".hada_w1_b") or k.endswith(".lokr_w2_b") or k.endswith(".p_layer.weight"):
                     shape = header[k].get("shape", [])
                     if len(shape) >= 2:
+                        info["rank"] = int(shape[0])
+                        break
+                elif k.endswith(".lambda_layer"):
+                    shape = header[k].get("shape", [])
+                    if shape:
+                        info["rank"] = int(shape[-1])
+                        break
+                elif k.endswith(".oft_blocks"):
+                    shape = header[k].get("shape", [])
+                    if shape:
                         info["rank"] = int(shape[0])
                         break
             if info["rank"] is None and info["algo"] == "lokr" and any(k.endswith(".lokr_w2") for k in tensor_keys):
@@ -565,7 +648,9 @@ def inspect_safetensors_lora(sf_path: Path) -> dict:
                         if len(w1_shape) >= 2:
                             info["lokr_factor"] = int(max(w1_shape[0], w1_shape[1]))
                             break
-        if info["alpha"] is None and info["rank"] is not None:
+        if info["alpha"] is None and info["algo"] == "oft":
+            info["alpha"] = 0.0
+        elif info["alpha"] is None and info["rank"] is not None:
             info["alpha"] = float(info["rank"])
     except Exception as e:
         print(f" Warning inspecting safetensors {sf_path}: {e}")
@@ -905,8 +990,8 @@ def _sync_jsonl_with_trigger(src_jsonl: Path, dst_jsonl: Path, valid_img_names: 
             continue
         rec[img_key] = img_name
         if trigger:
-            for cap_k in ("caption", "caption_nl", "text"):
-                if cap_k in rec and isinstance(rec[cap_k], str):
+            for cap_k in ("caption", "caption_nl", "text", "short"):
+                if cap_k in rec and isinstance(rec[cap_k], str) and rec[cap_k].strip():
                     rec[cap_k] = _inject_trigger_text(rec[cap_k], trigger)
             if "tags" in rec:
                 if isinstance(rec["tags"], list):
@@ -937,7 +1022,7 @@ def prepare_dataset_structure(source_data_dir: Path, workspace_data_dir: Path, r
     target_folder = workspace_data_dir / f"{repeats}_{lora_name}"
     target_folder.mkdir(parents=True, exist_ok=True)
     
-    img_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     raw_images = [f for f in source_data_dir.iterdir() if f.suffix.lower() in img_exts]
     
     print(f"Source Dataset: Found {len(raw_images)} images in {source_data_dir}")
@@ -1057,7 +1142,7 @@ def prepare_multi_subset_dataset(subsets: list, workspace_data_dir: Path) -> tup
     返回 (workspace_data_dir, subset_summaries_list)。
     """
     workspace_data_dir.mkdir(parents=True, exist_ok=True)
-    img_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
     active_specs = []
     used_folder_names = set()
@@ -1070,6 +1155,10 @@ def prepare_multi_subset_dataset(subsets: list, workspace_data_dir: Path) -> tup
         if not src_str or not os.path.isdir(src_str):
             raise FileNotFoundError(f"Subset #{idx} directory not found: {src_str}")
         rep = max(1, int(item.get("repeats", 1)))
+        try:
+            loss_w = round(max(0.05, min(5.0, float(item.get("loss_weight", 1.0) or 1.0))), 3)
+        except Exception:
+            loss_w = 1.0
         base_name = sanitize_subset_folder_name(item.get("name") or Path(src_str).name, idx)
         folder_name = f"{rep}_{base_name}"
         suffix_n = 2
@@ -1082,6 +1171,7 @@ def prepare_multi_subset_dataset(subsets: list, workspace_data_dir: Path) -> tup
             "folder_name": folder_name,
             "source_dir": Path(src_str).resolve(),
             "repeats": rep,
+            "loss_weight": loss_w,
             "trigger": str(item.get("trigger", "") or "").strip(),
         })
 
@@ -1165,6 +1255,7 @@ def prepare_multi_subset_dataset(subsets: list, workspace_data_dir: Path) -> tup
             "source_dir": str(src_dir),
             "images": len(raw_images),
             "repeats": spec["repeats"],
+            "loss_weight": spec["loss_weight"],
             "epoch_exposures": epoch_exp,
             "trigger": trigger_clean if trigger_clean else "(None)",
             "jsonl_rows": jsonl_rows,
@@ -1191,12 +1282,27 @@ def prepare_multi_subset_dataset(subsets: list, workspace_data_dir: Path) -> tup
     return workspace_data_dir, subset_summaries
 
 
-def _read_image_size(img_path: Path):
-    """读取图片原始像素宽高 (width, height)，仅解析文件头，不解码整张像素图。"""
+def _read_image_size(img_path: Path, exif_issues: list = None):
+    """读取图片原始像素宽高 (width, height)，并在可选列表中捕获损坏 EXIF 头告警。"""
+    import warnings
     try:
         from PIL import Image
-        with Image.open(img_path) as im:
-            return int(im.width), int(im.height)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with Image.open(img_path) as im:
+                w, h = int(im.width), int(im.height)
+                try:
+                    _ = im.getexif()
+                except Exception as ex:
+                    if exif_issues is not None:
+                        exif_issues.append(f"{img_path.name} (EXIF解析异常: {ex})")
+            if exif_issues is not None:
+                for warn_rec in caught:
+                    msg_txt = str(warn_rec.message)
+                    if "exif" in msg_txt.lower() or "tiff" in msg_txt.lower():
+                        exif_issues.append(f"{img_path.name} ({msg_txt.strip()})")
+                        break
+            return w, h
     except Exception:
         pass
 
@@ -1290,6 +1396,9 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
     按当前 MAX_TOKENS/分辨率预算估算在 OVERLONG='drop_tokens' 下会挤占并随机丢弃图像 Patch Token 的超长 .txt，
     以及疑似纯 Danbooru 逗号堆砌标注。
     """
+    import hashlib
+    from collections import Counter
+
     img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     target_area = max(256, int(resolution)) * max(256, int(resolution))
     est_image_tokens = max(1, target_area // 256)
@@ -1303,6 +1412,11 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
     extreme_aspect = []
     overlong_txt = []
     suspected_tags = []
+    negation_captions = []
+    high_ngram_overlap = []
+    duplicate_images = []
+    corrupt_exif = []
+    seen_hashes = {}
     subdir_summaries = []
 
     for entry in (targets or []):
@@ -1339,10 +1453,24 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
                 if fn and cap_txt:
                     jsonl_caps.setdefault(fn, []).append(cap_txt)
         sub_txt_ok = 0
+        sub_prefix_ngrams = []
         for img_p in imgs:
             total_images += 1
             rel_label = f"[{sub_name}] {img_p.name}"
-            size = _read_image_size(img_p)
+            try:
+                f_size = img_p.stat().st_size
+                if f_size > 256:
+                    img_hash = hashlib.md5(img_p.read_bytes()).hexdigest()
+                    if img_hash in seen_hashes:
+                        duplicate_images.append(f"{rel_label} (与 {seen_hashes[img_hash]} 内容完全重复)")
+                    else:
+                        seen_hashes[img_hash] = rel_label
+            except OSError:
+                pass
+            local_exif = []
+            size = _read_image_size(img_p, exif_issues=local_exif)
+            for ex_msg in local_exif:
+                corrupt_exif.append(f"[{sub_name}] {ex_msg}")
             if size is not None:
                 w, h = size
                 if w > 0 and h > 0:
@@ -1376,6 +1504,28 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
             if _is_suspected_tag_soup(raw_caption):
                 suspected_tags.append(f"{rel_label} (逗号 {raw_caption.count(',')} 个，疑似标签堆砌)")
 
+            # 肯定式防粉红大象检测（剔除双引号内真实画面台词，避免误报）
+            unquoted_cap = re.sub(r'"[^"]*"|“[^”]*”', " ", raw_caption)
+            neg_match = re.search(r"\b(no|without|not|never|lack of|free from|absent)\b", unquoted_cap, re.IGNORECASE)
+            if neg_match:
+                negation_captions.append(f"{rel_label} (含否定词 '{neg_match.group(1)}'，易触发粉红大象效应)")
+
+            # 统计剥离触发词后的句首 8-gram，捕捉 AI 批量打标残留的固定句首死壳
+            stripped_cap = raw_caption
+            if sub_trigger and stripped_cap.lower().startswith(sub_trigger.lower()):
+                stripped_cap = re.sub(rf"^{re.escape(sub_trigger)}[\s,;.:-]*", "", stripped_cap, flags=re.IGNORECASE)
+            words = re.findall(r"[A-Za-z0-9'-]+", stripped_cap.lower())
+            if len(words) >= 8:
+                sub_prefix_ngrams.append(" ".join(words[:8]))
+
+        if len(sub_prefix_ngrams) >= 6:
+            top_ng, top_cnt = Counter(sub_prefix_ngrams).most_common(1)[0]
+            ratio = top_cnt / len(sub_prefix_ngrams)
+            if top_cnt >= 4 and ratio > 0.40:
+                high_ngram_overlap.append(
+                    f"[{sub_name}] 高频同质句首 '{top_ng}...' 占比 {ratio:.0%} ({top_cnt}/{len(sub_prefix_ngrams)})"
+                )
+
         subdir_summaries.append({
             "name": sub_name,
             "path": str(sub_dir),
@@ -1383,7 +1533,11 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
             "captions": sub_txt_ok,
         })
 
-    issue_count = len(missing_dirs) + len(missing_txt) + len(low_res) + len(extreme_aspect) + len(overlong_txt) + len(suspected_tags)
+    issue_count = (
+        len(missing_dirs) + len(missing_txt) + len(low_res) + len(extreme_aspect)
+        + len(overlong_txt) + len(suspected_tags) + len(negation_captions)
+        + len(high_ngram_overlap) + len(duplicate_images) + len(corrupt_exif)
+    )
     if missing_dirs or total_images == 0:
         level = "error"
     elif issue_count > 0:
@@ -1440,6 +1594,26 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
         suspected_tags,
         "MOSS-Image 使用 Qwen3.5-9B 语义编码器，建议改用完整流畅的英文自然语言句子以防特征绑定混乱。"
     )
+    _append_section(
+        "疑似否定式描述 / 粉红大象风险 (Affirmative-Only Audit)",
+        negation_captions,
+        "引号外避免使用 no/without/not/free from 等否定词汇，请改为纯肯定式客观视觉白描。"
+    )
+    _append_section(
+        "高频同质句首死壳预警 (N-Gram Opening Overlap > 40%)",
+        high_ngram_overlap,
+        "多张标注句首高度雷同，极易触发 Qwen3.5 因果衰减偏科或画风模板化，请打散首句主体/媒介起手式。"
+    )
+    _append_section(
+        "内容完全重复的冗余底图 (Duplicate MD5)",
+        duplicate_images,
+        "删除完全重复的图片以防隐式翻倍过拟合。"
+    )
+    _append_section(
+        "损坏 EXIF 元数据警告 (Corrupt EXIF Header)",
+        corrupt_exif,
+        "用图像批处理工具清洗残损 EXIF 头再重存，防止预处理阶段报错或告警刷屏。"
+    )
 
     if level == "ok":
         lines.append("\n🎉 恭喜！图集全部体检项目均健康通过，可直接启动训练。")
@@ -1455,6 +1629,10 @@ def audit_dataset_directories(targets: list, max_tokens: int = 4352, resolution:
         "extreme_aspect": extreme_aspect,
         "overlong_txt": overlong_txt,
         "suspected_tags": suspected_tags,
+        "negation_captions": negation_captions,
+        "high_ngram_overlap": high_ngram_overlap,
+        "duplicate_images": duplicate_images,
+        "corrupt_exif": corrupt_exif,
         "report_text": "\n".join(lines),
     }
 
@@ -1746,6 +1924,16 @@ def main():
                         help="Teacher anti-concept-drift distillation mode: none (default) or weights (>=16GB VRAM)")
     parser.add_argument("--distill_weight", type=float, default=0.05,
                         help="Weight factor for teacher distillation loss (default: 0.05)")
+    parser.add_argument("--resample", type=str, default="lanczos",
+                        choices=["lanczos", "nearest", "bicubic", "bilinear", "box"],
+                        help="Image resize interpolation filter (use 'nearest' for pixel art / hard-edge datasets)")
+    parser.add_argument("--background", type=str, default="white",
+                        choices=["white", "gray", "black"],
+                        help="Alpha-channel background fill color for transparent PNGs (default: white; gray avoids white background lock-in)")
+    parser.add_argument("--tlora_min_rank", type=int, default=1,
+                        help="T-LoRA minimum active rank kept at highest noise timesteps (default: 1)")
+    parser.add_argument("--tlora_alpha", type=float, default=1.0,
+                        help="T-LoRA timestep rank mask curve exponent alpha (default: 1.0)")
     args = parser.parse_args()
 
     project_root = Path(__file__).resolve().parent
@@ -2075,26 +2263,32 @@ def main():
     has_any_jsonl = False
     if multi_subset_summaries:
         any_sub_jsonl = any((workspace_data_root / sub_rec["folder"] / "train.jsonl").is_file() for sub_rec in multi_subset_summaries)
+        any_custom_lw = any(abs(float(sub_rec.get("loss_weight", 1.0)) - 1.0) > 1e-6 for sub_rec in multi_subset_summaries)
         if any_sub_jsonl:
             has_any_jsonl = True
+        if any_sub_jsonl or any_custom_lw:
             for sub_rec in multi_subset_summaries:
                 sub_dir_p = workspace_data_root / sub_rec["folder"]
                 sub_jsonl = sub_dir_p / "train.jsonl"
                 sub_weight = max(1, int(sub_rec.get("repeats", 1)))
+                sub_lw = round(max(0.05, min(5.0, float(sub_rec.get("loss_weight", 1.0)))), 3)
                 if sub_jsonl.is_file():
-                    dataset_entries.append({
+                    ent = {
                         "source": "jsonl",
                         "path": sanitize_path(sub_jsonl),
                         "weight": sub_weight,
-                    })
+                    }
                 else:
-                    dataset_entries.append({
+                    ent = {
                         "source": "folder",
                         "path": sanitize_path(sub_dir_p),
                         "weight": sub_weight,
                         "recursive": False,
                         "txt_as": "nl",
-                    })
+                    }
+                if abs(sub_lw - 1.0) > 1e-6:
+                    ent["loss_weight"] = sub_lw
+                dataset_entries.append(ent)
         else:
             dataset_entries.append({
                 "source": "kohya",
@@ -2122,17 +2316,32 @@ def main():
                 "txt_as": "nl",
             })
 
+    has_trigger_head = bool((args.trigger_word or "").strip()) or any(
+        bool(str(sr.get("trigger", "") or "").strip()) and sr.get("trigger") != "(None)"
+        for sr in (multi_subset_summaries or [])
+    )
+    _tpl_p = trainer_dir / "src" / "kohakumoss_data" / "caption" / "template.py"
+    _supports_p_short = _tpl_p.is_file() and ("p_short" in _tpl_p.read_text(encoding="utf-8", errors="ignore"))
+
     req_cap_tpl = str(getattr(args, "caption_template", "auto") or "auto").strip().lower()
     if req_cap_tpl == "mix" or (req_cap_tpl == "auto" and has_any_jsonl):
         effective_caption_tpl = "mix"
         p_nl_val = max(0.0, min(1.0, float(getattr(args, "caption_p_nl", 0.75))))
         cap_variants_val = max(1, int(getattr(args, "caption_variants", 4)))
+        nl_tpl_dict = {"template": "nl", "p_short": 0.35} if (_supports_p_short and cap_variants_val >= 2) else {"template": "nl"}
+        tags_tpl_dict = {
+            "template": "tags",
+            "keep_first": 1 if has_trigger_head else 0,
+            "underscores": False,
+            "shuffle": True,
+            "tag_dropout": 0.1,
+        }
         caption_cfg_str = (
             "CAPTION = {\n"
             '    "template": "mix",\n'
             f'    "p_nl": {p_nl_val},\n'
-            '    "nl": {"template": "nl"},\n'
-            '    "tags": {"template": "tags", "shuffle": True, "tag_dropout": 0.1},\n'
+            f'    "nl": {json.dumps(nl_tpl_dict, ensure_ascii=False)},\n'
+            f'    "tags": {json.dumps(tags_tpl_dict, ensure_ascii=False)},\n'
             "}"
         )
     else:
@@ -2140,6 +2349,17 @@ def main():
         p_nl_val = 1.0
         cap_variants_val = 1
         caption_cfg_str = 'CAPTION = {\n    "template": "nl",\n}'
+
+    resample_val = str(getattr(args, "resample", "lanczos") or "lanczos").strip().lower()
+    if resample_val == "nearest":
+        _dec_p = trainer_dir / "src" / "kohakumoss_data" / "loader" / "decode.py"
+        if not (_dec_p.is_file() and '"nearest"' in _dec_p.read_text(encoding="utf-8", errors="ignore")):
+            print(" [Resample Guard] decode.py missing 'nearest' patch; falling back RESAMPLE -> 'box'.")
+            resample_val = "box"
+
+    background_val = str(getattr(args, "background", "white") or "white").strip().lower()
+    if background_val not in ("white", "gray", "black"):
+        background_val = "white"
 
     if str(args.text_device).strip().lower() == "cuda-ring":
         te_kwargs_str = f'TEXT_ENCODER_KWARGS = {{"path": "{sanitize_path(target_text)}", "device": "cuda", "plan": {{"memory": "ring"}}}}'
@@ -2153,6 +2373,8 @@ WEIGHTS = "{sanitized_weights_dir}"
 
 DATASETS = {datasets_repr}
 RESOLUTION_MODE = "resize"
+RESAMPLE = "{resample_val}"
+BACKGROUND = "{background_val}"
 TARGET_AREA = {args.resolution} * {args.resolution}
 UPSCALE = "never"
 ASPECT_RANGE = (0.33, 3.0)
@@ -2256,6 +2478,9 @@ VAE_ENCODE = {{"compile": "off"}}
     in_drop = max(0.0, min(0.99, float(args.input_dropout)))
     rank_drop = max(0.0, min(0.99, float(args.rank_dropout)))
     mod_drop = max(0.0, min(0.99, float(args.module_dropout)))
+    if args.algo in ("oft", "tlora") and args.dora:
+        print(f" [Adapter Guard] ALGO='{args.algo}' does not support DoRA; forcing DORA=False.")
+        args.dora = False
     if args.dora and in_drop > 0.0:
         print(f" [DoRA Guard] DoRA disables input dropout; forcing input_dropout {in_drop} -> 0.0 (rank/module dropout stay active).")
         in_drop = 0.0
@@ -2274,6 +2499,8 @@ VAE_ENCODE = {{"compile": "off"}}
 
     # 按 KohakuMossTrainer 官方 algo_*.py 配方注入各算法防坑参数，确保 LyCORIS 融合内核与 ComfyUI 导出零冲突
     lokr_factor_val = int(args.lokr_factor)
+    effective_alpha = args.alpha
+    loraplus_val = max(1.0, float(args.loraplus_ratio))
     if args.algo == "loha":
         algo_kwargs_str = 'ALGO_KWARGS = {"use_tucker": False, "use_scalar": False, "rank_dropout_scale": False}'
     elif args.algo == "lokr":
@@ -2281,10 +2508,17 @@ VAE_ENCODE = {{"compile": "off"}}
             f'ALGO_KWARGS = {{"factor": {lokr_factor_val}, "decompose_both": {bool(args.lokr_decompose_both)}, '
             f'"full_matrix": {bool(args.lokr_full_matrix)}, "use_tucker": False, "rank_dropout_scale": False}}'
         )
+    elif args.algo == "oft":
+        algo_kwargs_str = 'ALGO_KWARGS = {"constraint": 0.0, "rescaled": False}'
+        effective_alpha = 0.0
+        loraplus_val = 1.0
+    elif args.algo == "tlora":
+        _tl_min = max(1, min(int(args.rank), int(getattr(args, "tlora_min_rank", 1) or 1)))
+        _tl_alpha = max(0.1, float(getattr(args, "tlora_alpha", 1.0) or 1.0))
+        algo_kwargs_str = f'ALGO_KWARGS = {{"mask_min_rank": {_tl_min}, "mask_alpha": {_tl_alpha}}}'
     else:
         algo_kwargs_str = "ALGO_KWARGS = {}"
     dora_detach_val = True if args.dora else False
-    loraplus_val = max(1.0, float(args.loraplus_ratio))
 
     train_cfg_code = f"""
 from kohakuengine import use_config
@@ -2319,7 +2553,7 @@ DROPOUT = {{"input": {in_drop}, "rank": {rank_drop}, "module": {mod_drop}}}
 PRESET = "{args.target_preset}"
 LORAPLUS_RATIO = {loraplus_val}
 DIM = {args.rank}
-ALPHA = {args.alpha}
+ALPHA = {effective_alpha}
 STEPS = {effective_steps}
 GRAD_ACC = {grad_acc_val}
 OPTIMIZER = "{args.optimizer}"
@@ -2454,7 +2688,7 @@ SAVE_FUSED_QKV = False
         "repeats": args.repeats,
         "epochs": args.epochs,
         "rank": args.rank,
-        "alpha": args.alpha,
+        "alpha": effective_alpha,
         "algo": args.algo,
         "lokr_factor": lokr_factor_val,
         "lokr_full_matrix": bool(args.lokr_full_matrix),
@@ -2486,6 +2720,10 @@ SAVE_FUSED_QKV = False
         "overlong": args.overlong,
         "vram_preset": effective_preset,
         "resolution": args.resolution,
+        "resample": resample_val,
+        "background": background_val,
+        "tlora_min_rank": max(1, int(getattr(args, "tlora_min_rank", 1) or 1)),
+        "tlora_alpha": float(getattr(args, "tlora_alpha", 1.0) or 1.0),
         "model_variant": model_variant,
         "text_device": args.text_device,
         "caption_template": effective_caption_tpl,

@@ -12,6 +12,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.9.1] - 2026-11-29
+
+### Added
+- **像素硬边 `RESAMPLE="nearest"` 与透明图填充底色 `BACKGROUND` 控制（[`core/presets.py`](core/presets.py) / [`train_local.py`](train_local.py) / [`train_moss.py`](train_moss.py) / [`ui/tab_train.py`](ui/tab_train.py)）**：
+  - 双轨新增 `--resample {lanczos,nearest,bicubic,bilinear,box}` 与 `--background {white,gray,black}`，并在引擎 `apply_compatibility_patches` 幂等注入 `decode.py` 的 `nearest` 路由（自动规避 Pillow `NEAREST` 传入 `reducing_gap` 报错）；`pixel_style` 预设自动启用 `RESAMPLE="nearest"` 根治非整数倍分桶糊边。
+- **多子集梯度权重 `loss_weight` 与 T-LoRA 时间步掩码面板（[`ui/tab_dataset.py`](ui/tab_dataset.py) / [`ui/tab_train.py`](ui/tab_train.py) / [`ui/app.py`](ui/app.py) / [`core/task_profiles.py`](core/task_profiles.py)）**：
+  - 多子集列表与弹窗新增 `loss_weight`（范围 `[0.05, 5.0]`），自动展开 `DATASETS` 传入底层原生 `loss_weight`，8GB 显卡亦可低成本对对照集降权防撞脸；
+  - 选中 `ALGO="tlora"` 时动态展开 `MinRank` / `MaskAlpha` 参数行并明确提示 `-comfy` 静态展开为 `2r` 秩与 `-lycoris` 动态掩码的导出差异。
+- **深度图集体检增强与云端上传控台加固（[`train_local.py`](train_local.py) / [`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`ui/tab_cloud.py`](ui/tab_cloud.py) / [`gui_local.py`](gui_local.py)）**：
+  - `audit_dataset_directories` 新增引号外否定词扫描（防粉红大象）、句首 8-gram 重叠预警（`>40%`）、真实图片 MD5 内容查重与 PIL 损坏 EXIF 头告警捕获；
+  - 新增 `resolve_hf_repo_and_subdir`（HF 仓库框留空时自动反查 Token 用户名新建 `<user>/moss-lora-datasets` 私有库及按 LoRA 名子目录）、`detect_system_proxy_url`、上传流式进度、一键强停按钮 `btn_cloud_stop_upload`，以及 `gui_local.py` `_NullStream` 防 `pythonw.exe` 无窗口标准流崩溃。
+
+### Changed
+- **画风预设默认启用 EDM2 `EMA="power"` 与单流 DiT `LoRA+` 校准（[`core/presets.py`](core/presets.py)）**：
+  - `style`、`multi_style`、`lokr_style`、`pixel_style`、`muon_style` 默认开启 `EMA="power"`（双尺度平滑不占显存且无短步数惩罚），`character`/`multi_char`/`concept` 预设 `loraplus_ratio` 上调至 `"4.0"`（`antifit_char` 上调至 `"2.0"`），`lokr_style` 补充 `Factor=8 (~140MB)` 与 `Factor=16 (~36MB, quality_lokr16)` 适用规模说明。
+
+### Fixed
+- **修复 7 处参数未生效、静默篡改与并发爆显存缺陷（[`train_local.py`](train_local.py) / [`train_moss.py`](train_moss.py) / [`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`core/trainer_runner.py`](core/trainer_runner.py) / [`notebooks/kaggle_moss_lora_training.ipynb`](notebooks/kaggle_moss_lora_training.ipynb) / [`ui/app.py`](ui/app.py)）**：
+  - 修复 `mix` 模式下 `tags` 分支未设 `keep_first=1` 与 `underscores=False` 导致触发词下划线被替换为空格、随机乱序及被 dropout 丢弃的缺陷；
+  - 修复 `train.jsonl` `"short"` 字段在 `NaturalTemplate` 下未被采样的问题（幂等注入 `p_short=0.35` 钩子并在触发词同步流程补齐 `"short"`），同时在 `nl` 或无 `train.jsonl` 目录下于 GUI 灰显 `p_nl` 与 `Var`；
+  - 修复免 API 手动上传 `.ipynb` 模板及 `_build_configured_notebook_json` 缺失 v1.9+ 高阶变量与 CLI 传参，以及 `build_cloud_config_payload` 无条件覆写显式 `vram_preset="24g"`、`base_precision`、`text_device="cuda-ring"` 为 `"auto"` 的问题；
+  - 修复 `oft` / `tlora` 与 `DoRA` 未互斥导致的启动崩溃、强制 `oft` 使用官方 `ALPHA=0.0 / ALGO_KWARGS={"constraint": 0.0, "rescaled": False}` 与 `LORAPLUS_RATIO=1.0` 并在界面锁定对应控件，且在 `.safetensors` 头部嗅探补充 `.oft_blocks` 与 `.p_layer.`/`.lambda_layer` 识别；
+  - 修复 Kaggle Dual-T4 DDP 开启 `TEACHER="weights"` 或 `SAMPLE_EVERY>0` 时 Student 仍保留 `ckpt-resident` + `MAX_TOKENS=9216` 导致的双 5B OOM，自动降级为 `MEMORY_PROFILE="low"` + `MAX_TOKENS=6144`（Teacher）/`8192`（预览）；
+  - 补全本地 `prepare_dataset_structure` 与 `prepare_multi_subset_dataset` 对 `.bmp` 图片后缀的收纳支持。
+
 ## [1.9.0] - 2026-11-28
 
 ### Added
@@ -345,7 +370,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.5...v1.9.0
 [1.8.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.4...v1.8.5
 [1.8.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.3...v1.8.4

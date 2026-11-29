@@ -282,7 +282,7 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     app.cloud_hf_frame.columnconfigure(1, weight=2)
     app.cloud_hf_frame.columnconfigure(3, weight=1)
 
-    tk.Label(app.cloud_hf_frame, text="HF 仓库 / 链接:", bg=c["card_bg"], fg=c["accent_yellow"], font=(c["font_family"], 8, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 5), pady=(0, 4))
+    tk.Label(app.cloud_hf_frame, text="HF 仓库(可留空):", bg=c["card_bg"], fg=c["accent_yellow"], font=(c["font_family"], 8, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 5), pady=(0, 4))
     ent_hf_repo = tk.Entry(
         app.cloud_hf_frame,
         textvariable=app.var_hf_dataset_repo,
@@ -296,8 +296,8 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     ent_hf_repo.bind("<KeyRelease>", lambda _e: app.refresh_cloud_sync_summary())
     HoverTooltip(
         ent_hf_repo,
-        "填写 Hugging Face Dataset 仓库 ID（如 你的用户名/my-private-style）或完整网页 URL。\n"
-        "免费账号享 100GB 永久私有空间；开启下方自动上传后会自动建立 Private 私有仓库并上传图集与 .txt / subsets_cloud.json。",
+        "开启下方自动上传时可直接留空！只要填了 Write Token，程序会自动反查你的用户名并新建私有库 <用户名>/moss-lora-datasets（并按 LoRA 名自动建子目录）后回填；\n"
+        "也可手动填写 用户名/仓库名 或完整网页 URL（仅直拉已有仓库时必填）。",
     )
 
     tk.Label(app.cloud_hf_frame, text="仓内子目录:", bg=c["card_bg"], fg=c["text_main"], font=(c["font_family"], 8)).grid(row=0, column=2, sticky="w", padx=(0, 5), pady=(0, 4))
@@ -569,6 +569,24 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
         )
         btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         app.cloud_action_buttons.append(btn)
+
+    app.btn_cloud_stop_upload = FlatButton(
+        pipe_card,
+        text="🛑 一键停止当前上传 / 中止云端部署",
+        bg="#5c202a",
+        fg=c["accent_red"],
+        hover_bg="#7a2936",
+        pressed_bg="#3d141b",
+        font=(c["font_family"], 8, "bold"),
+        pady=5,
+        command=app.cloud_stop_active_upload,
+    )
+    app.btn_cloud_stop_upload.config(state=tk.DISABLED)
+    app.btn_cloud_stop_upload.pack(fill=tk.X, pady=(0, 5))
+    HoverTooltip(
+        app.btn_cloud_stop_upload,
+        "立即强杀正在运行的 curl.exe / kaggle.exe 图集上传进程，并阻止继续顺延下一镜像或推送训练任务。",
+    )
 
     fallback_row = tk.Frame(pipe_card, bg=c["bg_dark"])
     fallback_row.pack(fill=tk.X)

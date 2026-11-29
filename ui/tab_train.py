@@ -326,7 +326,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         hp_grid, 4, 0, "LoRA Alpha (缩放):", app.var_alpha,
         tip="一般等于 Rank（画风/标准）或 Rank/2（人物小图防死锁降强度）。",
     )
-    tgl_dora = ToggleButton(
+    app.tgl_dora = ToggleButton(
         hp_grid,
         variable=app.var_dora,
         text_on="DoRA 权重分解：已开启",
@@ -335,17 +335,17 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         off_fg=c["accent_purple"],
         command=app.on_dynamic_controls_changed,
     )
-    tgl_dora.grid(row=4, column=2, columnspan=2, sticky="ew", padx=(4, 10), pady=3)
-    HoverTooltip(tgl_dora, "DoRA (ICML 2024) 拆解方向与幅度提升人物/纹理精度；开启时引擎会强制把 InputDropout 锁为 0.0。")
+    app.tgl_dora.grid(row=4, column=2, columnspan=2, sticky="ew", padx=(4, 10), pady=3)
+    HoverTooltip(app.tgl_dora, "DoRA (ICML 2024) 拆解方向与幅度提升人物/纹理精度；开启时引擎会强制把 InputDropout 锁为 0.0（OFT/T-LoRA 不支持）。")
 
     _add_labeled_combo(
         hp_grid, 5, 0, "作用层预设 (Target):", app.var_target_preset,
         ["attn", "attn-mlp", "attn-mlp+modulation", "attn-mlp+text-refiner", "full-block", "all"],
         tip="标准首选 attn-mlp；多画风推荐 +modulation；多人物/概念绑定推荐 +text-refiner。",
     )
-    _add_labeled_combo(
-        hp_grid, 5, 2, "LoRA+ 速率倍增:", app.var_loraplus_ratio, ["1.0", "1.5", "2.0", "3.0", "4.0"], state="normal",
-        tip="B 矩阵学习率倍率（1.0=关闭，2.0=人物与概念收敛显著更快）。",
+    app.cb_loraplus = _add_labeled_combo(
+        hp_grid, 5, 2, "LoRA+ 速率倍增:", app.var_loraplus_ratio, ["1.0", "1.5", "2.0", "4.0", "6.0", "8.0"], state="normal",
+        tip="B 矩阵相对 A 矩阵学习率倍率（1.0=关闭；3072+ 维单流宽 DiT 人物/概念推荐 4.0~8.0，小图防过拟合 2.0；OFT 自动锁 1.0）。",
     )
 
     _add_labeled_combo(
@@ -476,7 +476,9 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     # LoKr 专属参数行 (仅 algo == "lokr" 显示)
     app.lokr_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
     tk.Label(app.lokr_row, text="LoKr Factor:", bg=c["card_bg"], fg=c["accent_peach"], font=(c["font_family"], 8, "bold")).pack(side=tk.LEFT)
-    ttk.Combobox(app.lokr_row, textvariable=app.var_lokr_factor, values=["-1", "4", "8", "16"], width=6).pack(side=tk.LEFT, padx=(4, 10))
+    cb_lf = ttk.Combobox(app.lokr_row, textvariable=app.var_lokr_factor, values=["-1", "4", "8", "16"], width=6)
+    cb_lf.pack(side=tk.LEFT, padx=(4, 10))
+    HoverTooltip(cb_lf, "Full Matrix 开启下：Factor=8 (~140MB 强力拟合适合>=35张大图) vs Factor=16 (~36MB 对齐上游 quality_lokr16，小图泛化更稳)。")
     ToggleButton(
         app.lokr_row, variable=app.var_lokr_full_matrix,
         text_on="Full Matrix: 开", text_off="Full Matrix: 关",
@@ -486,6 +488,24 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         app.lokr_row, variable=app.var_lokr_decompose_both,
         text_on="Decompose Both: 开", text_off="Decompose Both: 关",
         on_bg=c["accent_peach"], pady=2, padx=8,
+    ).pack(side=tk.LEFT)
+
+    # T-LoRA 专属时间步掩码行 (仅 algo == "tlora" 显示)
+    app.tlora_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
+    tk.Label(app.tlora_row, text="T-LoRA MinRank:", bg=c["card_bg"], fg=c["accent_blue"], font=(c["font_family"], 8, "bold")).pack(side=tk.LEFT)
+    cb_tmin = ttk.Combobox(app.tlora_row, textvariable=app.var_tlora_min_rank, values=["1", "2", "4", "8"], width=5)
+    cb_tmin.pack(side=tk.LEFT, padx=(3, 8))
+    HoverTooltip(cb_tmin, "高噪构图期保底激活的最小秩数（默认 1，仅保留最低 1~4 通道学构图防脸崩）。")
+    tk.Label(app.tlora_row, text="MaskAlpha:", bg=c["card_bg"], fg=c["accent_blue"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
+    cb_talpha = ttk.Combobox(app.tlora_row, textvariable=app.var_tlora_alpha, values=["0.5", "1.0", "1.5", "2.0"], width=5)
+    cb_talpha.pack(side=tk.LEFT, padx=(3, 8))
+    HoverTooltip(cb_talpha, "时间步秩释放曲线幂指数 alpha（越大代表仅在最末端低噪阶段才放开全秩细节）。")
+    tk.Label(
+        app.tlora_row,
+        text="⚠️ -comfy导出将展开为静态2r秩，动态掩码请用-lycoris",
+        bg=c["card_bg"],
+        fg=c["accent_yellow"],
+        font=(c["font_family"], 8),
     ).pack(side=tk.LEFT)
 
     # 归一化层微调 & 正则化行 (固定在 drop_row 之前)
@@ -571,7 +591,19 @@ def build_train_tab(parent, app) -> ScrollableFrame:
         insertbackground=c["text_main"], relief=tk.FLAT, font=("Consolas", 8), width=7,
     ).pack(side=tk.LEFT, padx=(3, 10))
     tk.Label(aug_row, text="Tune表:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
-    ttk.Combobox(aug_row, textvariable=app.var_tune, values=["off", "table"], state="readonly", width=7).pack(side=tk.LEFT, padx=(3, 0))
+    ttk.Combobox(aug_row, textvariable=app.var_tune, values=["off", "table"], state="readonly", width=7).pack(side=tk.LEFT, padx=(3, 10))
+    tk.Label(aug_row, text="缩放:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
+    app.cb_resample = ttk.Combobox(
+        aug_row, textvariable=app.var_resample, values=["lanczos", "nearest", "bicubic", "bilinear", "box"], state="readonly", width=8
+    )
+    app.cb_resample.pack(side=tk.LEFT, padx=(3, 8))
+    HoverTooltip(app.cb_resample, "日常插画/写真选 lanczos；像素画/极锐赛璐璐硬边选 nearest（最邻近无损缩放防糊边，像素预设自动启用）。")
+    tk.Label(aug_row, text="底色:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
+    app.cb_background = ttk.Combobox(
+        aug_row, textvariable=app.var_background, values=["white", "gray", "black"], state="readonly", width=6
+    )
+    app.cb_background.pack(side=tk.LEFT, padx=(3, 0))
+    HoverTooltip(app.cb_background, "透明 PNG 抠图合成为 RGB 的底色填充（默认 white；人物抠图立绘建议改 gray 避免死记纯白背景）。")
 
     # v1.9.0 JSONL 多粒度标注 & 引擎加速行
     caption_accel_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
@@ -579,17 +611,20 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     tk.Label(caption_accel_row, text="标注流:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
     cb_cap = ttk.Combobox(caption_accel_row, textvariable=app.var_caption_template, values=["auto", "nl", "mix"], state="readonly", width=6)
     cb_cap.pack(side=tk.LEFT, padx=(2, 6))
-    HoverTooltip(cb_cap, "auto：目录存在 train.jsonl 时自动切入 mix 双路混合模板，否则使用 nl。")
+    cb_cap.bind("<<ComboboxSelected>>", lambda _e: app.on_dynamic_controls_changed())
+    HoverTooltip(cb_cap, "auto：目录存在 train.jsonl 时自动切入 mix 双路混合模板（含 short 短句 + tags 首触发词锁定），否则使用 nl；设为 nl 时忽略 p_nl 与 Var。")
     tk.Label(caption_accel_row, text="p_nl:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
-    tk.Entry(
+    app.ent_caption_p_nl = tk.Entry(
         caption_accel_row, textvariable=app.var_caption_p_nl, bg=c["input_bg"], fg=c["text_main"],
         insertbackground=c["text_main"], relief=tk.FLAT, font=("Consolas", 8), width=5,
-    ).pack(side=tk.LEFT, padx=(2, 6))
+    )
+    app.ent_caption_p_nl.pack(side=tk.LEFT, padx=(2, 6))
     tk.Label(caption_accel_row, text="Var:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
-    tk.Entry(
+    app.ent_caption_variants = tk.Entry(
         caption_accel_row, textvariable=app.var_caption_variants, bg=c["input_bg"], fg=c["text_main"],
         insertbackground=c["text_main"], relief=tk.FLAT, font=("Consolas", 8), width=3,
-    ).pack(side=tk.LEFT, padx=(2, 8))
+    )
+    app.ent_caption_variants.pack(side=tk.LEFT, padx=(2, 8))
     ToggleButton(
         caption_accel_row, variable=app.var_int8_compute,
         text_on="INT8算力: 开", text_off="INT8算力: 关",

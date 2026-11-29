@@ -36,6 +36,10 @@ ADVANCED_DEFAULTS = {
     "sample_prompt": "",
     "teacher_mode": "none",
     "distill_weight": "0.05",
+    "resample": "lanczos",
+    "background": "white",
+    "tlora_min_rank": "1",
+    "tlora_alpha": "1.0",
 }
 
 # 防欠拟合优化器更新步数安全下限（尤其针对 Dual-T4 DDP 4 图/步吞吐下的 10~25 张小图集）
@@ -79,7 +83,7 @@ PRESETS = [
             "grad_acc": "1",
             "timestep_mu": "-0.45",
             "text_drop": "0.10",
-            "ema": "0.0",
+            "ema": "power",
             "lora_name": "my_art_style",
             "trigger_word": "",
         },
@@ -89,7 +93,7 @@ PRESETS = [
             "• 算法结构：标准 LoRA (Rank=32 / Alpha=32.0, DoRA 关闭防锁死构图轮廓)\n"
             "• 注入范围：attn-mlp（注意力 + 前馈网络双覆盖，兼顾光影排布与色彩渲染）\n"
             "• 时间步重心：moss (mu=-0.45)，覆盖全局光影色温同时强化笔触质感与线稿收敛\n"
-            "• 曝光与优化：Repeats=4 / Epochs=6（24 次/图），LR=1e-4（双卡 T4 1.2e-4），Text Drop=0.10，默认 EMA=0.0（长步数画风可在高级面板切换 EMA=power）\n"
+            "• 曝光与平滑：Repeats=4 / Epochs=6（24 次/图），LR=1e-4（双卡 T4 1.2e-4），Text Drop=0.10，默认启用 EMA=power（EDM2 双尺度平滑，滤除末期噪点且不受短步数惩罚）\n"
             "• 提示词建议：触发词栏已保留您的原有输入（无固定风格触发词亦可留空），建议将画风本体词从 .txt 中剪枝以集中学习笔触。"
         ),
     },
@@ -110,7 +114,7 @@ PRESETS = [
             "algo": "lora",
             "dora": True,
             "target_preset": "attn-mlp",
-            "loraplus_ratio": "2.0",
+            "loraplus_ratio": "4.0",
             "lr": "8e-5",
             "grad_acc": "2",
             "timestep_mu": "0.35",
@@ -123,7 +127,7 @@ PRESETS = [
         "dialog_message": (
             "已配置高精度【单人角色 DoRA】方案：\n"
             "• 权重解耦：开启 DoRA + Rank=24 / Alpha=24.0（精准锁定五官瞳孔与发饰裁片，抑制 32+ 高秩带来的训练背景死记）\n"
-            "• 加速收敛：开启 LoRA+ (2.0) + GradAcc=2 平滑单图梯度方差 + LR=8e-5（双卡 T4 自动设为 GradAcc=1 / LR=1e-4）\n"
+            "• 加速收敛：单流宽 DiT 开启 LoRA+ (4.0) + GradAcc=2 平滑单图梯度方差 + LR=8e-5（双卡 T4 自动设为 GradAcc=1 / LR=1e-4）\n"
             "• 时间步重心：moss (mu=+0.35)，将低噪高频细节区采样占比提升至约 27.5%，专攻瞳孔高光与复杂服饰纹理\n"
             "• 触发词与泛化：Text Drop=0.06 兼顾触发词绑定与无词泛化弹性；请在【核心触发词】栏填入角色英文名。"
         ),
@@ -145,7 +149,7 @@ PRESETS = [
             "algo": "lora",
             "dora": True,
             "target_preset": "attn-mlp+text-refiner",
-            "loraplus_ratio": "2.0",
+            "loraplus_ratio": "4.0",
             "lr": "8e-5",
             "grad_acc": "2",
             "timestep_mu": "0.35",
@@ -158,7 +162,7 @@ PRESETS = [
         "dialog_message": (
             "已为您自动开启【多子集配比】并配置防串脸参数：\n"
             "• 专属注入：attn-mlp+text-refiner（训练文本重整层，强化 Qwen3.5-9B 区分不同角色专属触发词的语义边界）\n"
-            "• 充足容量：DoRA + Rank=48 / Alpha=48.0 + LoRA+ (2.0) + Text Drop=0.05 + mu=+0.35\n"
+            "• 充足容量：DoRA + Rank=48 / Alpha=48.0 + LoRA+ (4.0) + Text Drop=0.05 + mu=+0.35\n"
             "• 下一步操作：请切换到上方【📂 数据与续炼】标签页添加各角色文件夹与独立触发词，点击【⚖️ 自动反比配平 Repeats】后再对齐步数（保底 >=240 步）。"
         ),
     },
@@ -184,7 +188,7 @@ PRESETS = [
             "grad_acc": "2",
             "timestep_mu": "-0.45",
             "text_drop": "0.10",
-            "ema": "0.0",
+            "ema": "power",
             "lora_name": "my_multi_style",
             "trigger_word": "",
         },
@@ -192,7 +196,7 @@ PRESETS = [
         "dialog_message": (
             "已自动开启【多子集配比】并配置多画风融合参数：\n"
             "• 专属注入：attn-mlp+modulation（额外纳入 AdaLN 全局调制投影，解耦不同画风的色彩氛围与光影基底）\n"
-            "• 容量与采样：DoRA + Rank=48 / Alpha=48.0 + LR=1e-4 + mu=-0.45 + Text Drop=0.10\n"
+            "• 容量与平滑：DoRA + Rank=48 / Alpha=48.0 + LR=1e-4 + mu=-0.45 + Text Drop=0.10 + EMA=power\n"
             "• 下一步操作：请在【📂 数据与续炼】中为各画风子集设置不同触发前缀（如 style_ink, style_cel），点击【⚖️ 自动反比配平 Repeats】后再对齐步数。"
         ),
     },
@@ -213,7 +217,7 @@ PRESETS = [
             "algo": "lora",
             "dora": True,
             "target_preset": "attn-mlp+text-refiner",
-            "loraplus_ratio": "2.0",
+            "loraplus_ratio": "4.0",
             "lr": "1e-4",
             "grad_acc": "2",
             "timestep_mu": "0.0",
@@ -225,7 +229,7 @@ PRESETS = [
         "dialog_title": "💡 概念与动作预设已加载",
         "dialog_message": (
             "已配置【特定概念 / 复杂动作 / 特殊构图视角】方案：\n"
-            "• 注入范围：attn-mlp+text-refiner + DoRA (Rank=32 / Alpha=32.0) + LoRA+ (2.0)\n"
+            "• 注入范围：attn-mlp+text-refiner + DoRA (Rank=32 / Alpha=32.0) + LoRA+ (4.0)\n"
             "• 对称时间步：moss (mu=0.0)，全频段均衡覆盖大肢体骨架排布与局部手部/道具交互细节（Text Drop=0.08）\n"
             "• 曝光建议：Repeats=6 / Epochs=4（24 次/图），请在 .txt 或 train.jsonl 中使用准确英文自然语言描述空间方位与交互关系。"
         ),
@@ -255,17 +259,17 @@ PRESETS = [
             "grad_acc": "1",
             "timestep_mu": "-0.45",
             "text_drop": "0.10",
-            "ema": "0.0",
+            "ema": "power",
             "lora_name": "my_lokr_style",
             "trigger_word": "",
         },
         "dialog_title": "💎 LoKr 满秩高还原画风预设已加载",
         "dialog_message": (
             "已校准 LyCORIS / KohakuMossTrainer 满秩 Kronecker 高还原画风方案：\n"
-            "• 算法矩阵：LoKr + Full Matrix 开启 + Factor=8 + Rank=10000 / Alpha=1.0（强制大维度精确满秩 Kronecker 乘积，杜绝伪满秩低秩坍缩）\n"
+            "• 算法矩阵：LoKr + Full Matrix 开启 + Factor=8 + Rank=10000 / Alpha=1.0（>=35 张大图强力拟合，成品约 140MB；若是 15~25 张小画风集，可在高阶抽屉改 Factor=16 紧凑满秩约 36MB 更抗过拟合）\n"
             "• 注入与学习率：attn-mlp+modulation + LR=3e-4（双卡 T4 自动升至 4e-4，匹配 Factor=8 梯度范数）+ Text Drop=0.10\n"
-            "• 纹理时间步：moss (mu=-0.45)，平衡全局色温氛围、笔触线条与高对比锐度\n"
-            "• 产物加载：默认导出 -comfy 与 -lycoris 双格式（EMA=0.0 零冗余），ComfyUI 原生 Load LoRA 或 LycorisLoader 均可直读。"
+            "• 纹理与平滑：moss (mu=-0.45) + 默认启用 EMA=power（额外导出 -power* 双尺度自适应平滑权重，不占额外显存）\n"
+            "• 产物加载：默认导出 -comfy 与 -lycoris 双格式（及 -power* 平滑版本），ComfyUI 原生 Load LoRA 或 LycorisLoader 均可直读。"
         ),
     },
     {
@@ -293,7 +297,8 @@ PRESETS = [
             "grad_acc": "1",
             "timestep_mu": "-0.35",
             "text_drop": "0.10",
-            "ema": "0.0",
+            "ema": "power",
+            "resample": "nearest",
             "lora_name": "my_pixel_style",
             "trigger_word": "",
         },
@@ -301,8 +306,8 @@ PRESETS = [
         "dialog_message": (
             "已配置专为 Pixel Art / Sprite / 极锐赛璐璐平涂设计的 LoKr 满秩高频方案：\n"
             "• 算法矩阵：LoKr + Full Matrix + Factor=8 + Rank=10000 / Alpha=1.0（无锯齿丢失的精确网格响应，专注 attn-mlp 防止 AdaLN 泛糊）\n"
-            "• 曝光与学习率：Repeats=8 / Epochs=5 + LR=3e-4（双卡 T4 4e-4）+ mu=-0.35（强化高频像素网格与锐利边缘）+ Text Drop=0.10\n"
-            "• 数据提醒：像素小图训练前务必采用 Nearest-Neighbor 最近邻整数倍放大至适配 MOSS 的基准分辨率，严禁双线性/三次插值糊边！"
+            "• 曝光与平滑：Repeats=8 / Epochs=5 + LR=3e-4（双卡 T4 4e-4）+ mu=-0.35 + EMA=power（EDM2 滤除高频格点抖动）\n"
+            "• 无损采样：已自动切换 RESAMPLE='nearest' 最邻近无损插值（引擎分桶缩放不产生模糊半透明过渡像素），小图前置放大仍建议采用整数倍 Nearest！"
         ),
     },
     {
@@ -322,7 +327,7 @@ PRESETS = [
             "algo": "lora",
             "dora": True,
             "target_preset": "attn-mlp",
-            "loraplus_ratio": "1.5",
+            "loraplus_ratio": "2.0",
             "lr": "8e-5",
             "grad_acc": "2",
             "timestep_mu": "0.35",
@@ -339,7 +344,7 @@ PRESETS = [
             "已针对 8~18 张稀缺角色/概念图集配置【半秩物理阻尼 + 防欠拟合保底】方案：\n"
             "• 结构阻尼：DoRA + Rank=16 / Alpha=8.0（0.5 倍缩放比物理抑制背景死记与色块烤焦，替代旧版高秩+超低LR欠拟合组合）\n"
             "• 温和正则：Rank Dropout=0.05 + Module Dropout=0.05（DoRA 下自动锁死 Input Dropout=0.0）+ Text Drop=0.06 防止过拟合\n"
-            "• 充足更新：Repeats=8 / Epochs=4 + LoRA+ (1.5) + LR=8e-5（双卡 T4 自动升至 1e-4 并执行 >=180 步防坍缩保底）。"
+            "• 充足更新：Repeats=8 / Epochs=4 + LoRA+ (2.0) + LR=8e-5（双卡 T4 自动升至 1e-4 并执行 >=180 步防坍缩保底）。"
         ),
     },
     {
@@ -366,7 +371,7 @@ PRESETS = [
             "optimizer": "muon",
             "weight_decay": "0.02",
             "text_drop": "0.10",
-            "ema": "0.0",
+            "ema": "power",
             "lora_name": "my_muon_style",
             "trigger_word": "",
         },

@@ -200,11 +200,16 @@ def _normalize_subsets(raw_subsets, *, portable: bool = False) -> list:
             repeats = max(1, int(float(item.get("repeats", 1) or 1)))
         except Exception:
             repeats = 1
+        try:
+            loss_w = round(max(0.05, min(5.0, float(item.get("loss_weight", 1.0) or 1.0))), 3)
+        except Exception:
+            loss_w = 1.0
         out.append(
             {
                 "name": str(item.get("name", f"subset_{idx + 1}") or f"subset_{idx + 1}").strip(),
                 "path": "" if portable else str(item.get("path", "") or "").strip(),
                 "repeats": repeats,
+                "loss_weight": loss_w,
                 "trigger": str(item.get("trigger", "") or "").strip(),
                 "enabled": bool(item.get("enabled", True)),
             }
@@ -265,7 +270,7 @@ def sanitize_profile_config(raw_cfg: dict, *, portable: bool = False) -> dict:
     merged["train_mode"] = tmode if tmode in ("fresh", "resume", "init_from") else "fresh"
 
     vram_p = str(merged.get("vram_preset", "auto") or "auto").strip().lower()
-    merged["vram_preset"] = vram_p if vram_p in ("auto", "6g", "8g", "12g", "16g") else "auto"
+    merged["vram_preset"] = vram_p if vram_p in ("auto", "6g", "8g", "12g", "16g", "24g") else "auto"
 
     ext_url = str(merged.get("external_dataset_url", "") or "").strip()
     if "x-amz-signature=" in ext_url.lower():
@@ -825,7 +830,8 @@ def format_profile_summary(profile: dict) -> dict:
         f"【核心超参数】目标算力：{compute_label}  |  结构：{algo_spec}  |  Alpha：{cfg.get('alpha')}  |  Target：{cfg.get('target_preset')}",
         f"  分辨率：{cfg.get('resolution')}px  |  Repeats：{cfg.get('repeats')}  |  Epochs：{cfg.get('epochs')}  |  Steps：{cfg.get('steps')}  |  SaveEvery：{cfg.get('save_every')}",
         f"  LR：{cfg.get('lr')}  |  LoRA+：{cfg.get('loraplus_ratio')}  |  GradAcc：{cfg.get('grad_acc')}  |  优化器：{cfg.get('optimizer')} ({cfg.get('lr_scheduler')})",
-        f"  时间步：{cfg.get('timestep')} (mu={cfg.get('timestep_mu')})  |  EMA：{cfg.get('ema')}  |  TextDrop：{cfg.get('text_drop')}  |  Flip：{'开' if cfg.get('flip') else '关'}",
+        f"  时间步：{cfg.get('timestep')} (mu={cfg.get('timestep_mu')})  |  EMA：{cfg.get('ema')}  |  TextDrop：{cfg.get('text_drop')}  |  Flip：{'开' if cfg.get('flip') else '关'}  |  缩放：{cfg.get('resample', 'lanczos')}  |  底色：{cfg.get('background', 'white')}"
+        + (f"  |  T-LoRA(min_rank={cfg.get('tlora_min_rank', '1')}, alpha={cfg.get('tlora_alpha', '1.0')})" if cfg.get("algo") == "tlora" else ""),
         f"  高级引擎：标注模板={cfg.get('caption_template', 'auto')} (p_nl={cfg.get('caption_p_nl', '0.75')}, var={cfg.get('caption_variants', '4')})  |  Compile={cfg.get('compile_mode', 'off')}  |  INT8计算={'开' if cfg.get('int8_compute') else '关'}  |  预览间隔={cfg.get('sample_every', '0')}  |  Teacher={cfg.get('teacher_mode', 'none')}",
         "",
         f"【本地硬件档位】Precision：{cfg.get('precision')}  |  BasePrec：{cfg.get('base_precision')}  |  VRAM：{cfg.get('vram_preset')}  |  TextEnc：{cfg.get('text_device')}  |  VAE：{cfg.get('vae_device')}",

@@ -23,7 +23,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.9.0"
+    return "1.9.1"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:
@@ -307,6 +307,16 @@ parser.add_argument("--teacher_mode", type=str, default=os.environ.get("TEACHER_
                     help="Teacher anti-concept-drift distillation mode: none or weights (>=16GB VRAM)")
 parser.add_argument("--distill_weight", type=float, default=float(os.environ.get("DISTILL_WEIGHT", "0.05")),
                     help="Weight factor for teacher distillation loss (default: 0.05)")
+parser.add_argument("--resample", type=str, default=os.environ.get("RESAMPLE", "lanczos"),
+                    choices=["lanczos", "nearest", "bicubic", "bilinear", "box"],
+                    help="Image resize interpolation filter (use 'nearest' for pixel art / hard-edge datasets)")
+parser.add_argument("--background", type=str, default=os.environ.get("BACKGROUND", "white"),
+                    choices=["white", "gray", "black"],
+                    help="Alpha-channel background fill color for transparent PNGs (default: white)")
+parser.add_argument("--tlora_min_rank", type=int, default=int(os.environ.get("TLORA_MIN_RANK", "1")),
+                    help="T-LoRA minimum active rank kept at highest noise timesteps (default: 1)")
+parser.add_argument("--tlora_alpha", type=float, default=float(os.environ.get("TLORA_ALPHA", "1.0")),
+                    help="T-LoRA timestep rank mask curve exponent alpha (default: 1.0)")
 parser.add_argument("--gpus", type=str, default=os.environ.get("GPUS", "auto"),
                     choices=["auto", "1", "2"],
                     help="Active GPU count: auto (2 on Linux with >=2 GPUs), 1, or 2 (default: auto)")
@@ -410,6 +420,8 @@ def _apply_cloud_config_overrides(arg_parser: argparse.ArgumentParser) -> argpar
 
 
 args = _apply_cloud_config_overrides(parser)
+if args.algo in ("oft", "tlora") and args.dora:
+    args.dora = False
 if args.dry_config_check:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -554,12 +566,34 @@ if args.base_quant == "auto":
 else:
     use_int8_backbone = (args.base_quant == "int8")
 
+def _resolve_ddp_16g_profile(teacher_mode: str, sample_every: int) -> tuple:
+    """在 Dual-T4 16GB DDP 模式下协调 Teacher 蒸馏与步内预览，防止与 Student ckpt-resident 双重驻留导致 OOM。"""
+    t_mode = str(teacher_mode or "none").strip().lower()
+    s_every = max(0, int(sample_every or 0))
+    if t_mode == "weights":
+        return "low", 6144, (
+            " [Dual-GPU DDP + Teacher Guard] 2x T4 16GB with TEACHER='weights' downgraded Student profile "
+            "to MEMORY_PROFILE='low', MAX_TOKENS=6144 to prevent OOM."
+        )
+    if s_every > 0:
+        return "low", 8192, (
+            " [Dual-GPU DDP + Preview Guard] 2x T4 16GB with SAMPLE_EVERY>0 downgraded Student profile "
+            "to MEMORY_PROFILE='low', MAX_TOKENS=8192."
+        )
+    return "ckpt-resident", 9216, (
+        " [Dual-GPU DDP] 2x T4 16GB: Enabled int8 backbone resident mode "
+        "(MEMORY_PROFILE='ckpt-resident', MAX_TOKENS=9216 -> 2x 1024px/GPU = 4 imgs/step)."
+    )
+
+
 parallel_cfg_str = ""
 if effective_parallel == "ddp":
     if effective_preset == "16g" and use_int8_backbone:
-        base_profile_name = "ckpt-resident"
-        max_tokens_val = 9216
-        print(" [Dual-GPU DDP] 2x T4 16GB: Enabled int8 backbone resident mode (MEMORY_PROFILE='ckpt-resident', MAX_TOKENS=9216 -> 2x 1024px/GPU = 4 imgs/step).")
+        base_profile_name, max_tokens_val, _ddp_msg = _resolve_ddp_16g_profile(
+            getattr(args, "teacher_mode", "none"),
+            getattr(args, "sample_every", 0),
+        )
+        print(_ddp_msg)
     parallel_cfg_str = (
         'PARALLEL = "ddp"\n'
         'DEVICES = (0, 1)\n'
@@ -894,8 +928,8 @@ def _cloud_sync_jsonl(src_jsonl: str, dst_jsonl: str, valid_img_names: set, trig
                 continue
             rec[img_key] = img_name
             if trigger:
-                for cap_k in ("caption", "caption_nl", "text"):
-                    if cap_k in rec and isinstance(rec[cap_k], str):
+                for cap_k in ("caption", "caption_nl", "text", "short"):
+                    if cap_k in rec and isinstance(rec[cap_k], str) and rec[cap_k].strip():
                         rec[cap_k] = _cloud_inject_trigger_text(rec[cap_k], trigger)
                 if "tags" in rec:
                     if isinstance(rec["tags"], list):
@@ -926,6 +960,10 @@ if parsed_cloud_subsets:
         if not s_dir or not os.path.isdir(s_dir):
             raise FileNotFoundError(f"Cloud subset #{idx} directory not found: {s_dir}")
         s_rep = max(1, int(item.get("repeats", 1)))
+        try:
+            s_lw = round(max(0.05, min(5.0, float(item.get("loss_weight", 1.0) or 1.0))), 3)
+        except Exception:
+            s_lw = 1.0
         s_name_raw = str(item.get("name") or os.path.basename(s_dir.rstrip("/\\")))
         s_name = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", s_name_raw).strip("_") or f"subset_{idx}"
         folder_name = f"{s_rep}_{s_name}"
@@ -959,7 +997,7 @@ if parsed_cloud_subsets:
         total_exp += exp
         cloud_subsets_summary.append({
             "name": s_name_raw, "folder": folder_name, "images": len(src_imgs),
-            "repeats": s_rep, "epoch_exposures": exp, "trigger": s_trig or "(None)"
+            "repeats": s_rep, "loss_weight": s_lw, "epoch_exposures": exp, "trigger": s_trig or "(None)"
         })
 
     for sub_name in os.listdir(workspace_data_root):
@@ -1234,6 +1272,76 @@ if os.path.exists(entry_py_file):
     except Exception as en_err:
         print("Note: Could not patch entry.py for EMA export:", en_err)
 
+decode_py_file = os.path.join(trainer_dir, "src", "kohakumoss_data", "loader", "decode.py")
+if os.path.exists(decode_py_file):
+    try:
+        with open(decode_py_file, "r", encoding="utf-8") as f:
+            dec_content = f.read()
+        if "MOSS_PIPELINE_PATCH_NEAREST_RESAMPLE" not in dec_content:
+            target_map = '    "box": Image.Resampling.BOX,\n}'
+            repl_map = (
+                '    "box": Image.Resampling.BOX,\n'
+                '    "nearest": Image.Resampling.NEAREST,\n'
+                '}  # [MOSS_PIPELINE_PATCH_NEAREST_RESAMPLE]'
+            )
+            target_resize = "img = img.resize((tw, th), self.resample, reducing_gap=3.0)"
+            repl_resize = (
+                "img = img.resize((tw, th), self.resample, "
+                "**({} if self.resample == Image.Resampling.NEAREST else {\"reducing_gap\": 3.0}))"
+            )
+            if target_map in dec_content and target_resize in dec_content:
+                dec_patched = dec_content.replace(target_map, repl_map, 1).replace(target_resize, repl_resize, 1)
+                compile(dec_patched, decode_py_file, "exec")
+                with open(decode_py_file, "w", encoding="utf-8") as f:
+                    f.write(dec_patched)
+                print("Injected nearest-neighbor RESAMPLE support into loader/decode.py.")
+    except Exception as dec_err:
+        print("Note: Could not patch decode.py for nearest resample:", dec_err)
+
+tpl_py_file = os.path.join(trainer_dir, "src", "kohakumoss_data", "caption", "template.py")
+if os.path.exists(tpl_py_file):
+    try:
+        with open(tpl_py_file, "r", encoding="utf-8") as f:
+            tpl_content = f.read()
+        if "MOSS_PIPELINE_PATCH_JSONL_SHORT_NL" not in tpl_content:
+            target_nl = (
+                '    def __init__(self, keep: tuple[str, ...] = (), fallback: dict | None = None):\n'
+                '        self.keep = tuple(keep)\n'
+                '        self.fallback = build(fallback or {"template": "tags"}, CAPTIONS, "template")\n\n'
+                '    def render(self, row: CatalogRow, rng: np.random.Generator) -> str:\n'
+                '        if not row.caption_nl:\n'
+                '            return self.fallback.render(row, rng)\n'
+                '        head = _keep_values(row, self.keep)\n'
+                '        lead = (", ".join(head) + ". ") if head else ""\n'
+                '        return lead + row.caption_nl'
+            )
+            repl_nl = (
+                '    def __init__(self, keep: tuple[str, ...] = (), fallback: dict | None = None, p_short: float = 0.0):\n'
+                '        # [MOSS_PIPELINE_PATCH_JSONL_SHORT_NL]\n'
+                '        self.keep = tuple(keep)\n'
+                '        self.fallback = build(fallback or {"template": "tags"}, CAPTIONS, "template")\n'
+                '        self.p_short = max(0.0, min(1.0, float(p_short)))\n\n'
+                '    def render(self, row: CatalogRow, rng: np.random.Generator) -> str:\n'
+                '        if not row.caption_nl:\n'
+                '            return self.fallback.render(row, rng)\n'
+                '        text = row.caption_nl\n'
+                '        if self.p_short > 0.0 and isinstance(getattr(row, "json", None), dict):\n'
+                '            short_val = str(row.json.get("short") or "").strip()\n'
+                '            if short_val and short_val != text and rng.random() < self.p_short:\n'
+                '                text = short_val\n'
+                '        head = _keep_values(row, self.keep)\n'
+                '        lead = (", ".join(head) + ". ") if head else ""\n'
+                '        return lead + text'
+            )
+            if target_nl in tpl_content:
+                tpl_patched = tpl_content.replace(target_nl, repl_nl, 1)
+                compile(tpl_patched, tpl_py_file, "exec")
+                with open(tpl_py_file, "w", encoding="utf-8") as f:
+                    f.write(tpl_patched)
+                print("Injected JSONL 'short' sampling support into caption/template.py.")
+    except Exception as tpl_err:
+        print("Note: Could not patch template.py for JSONL short:", tpl_err)
+
 os.chdir(trainer_dir)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "--no-deps", "-e", "."], check=True)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "kohaku-engine", "kohakuvault", "lycoris-lora", "anyschedule"], check=True)
@@ -1444,6 +1552,10 @@ def _inspect_safetensors(sf_path: str) -> dict:
                 info["algo"] = "loha"
             elif any(".lokr_w" in k for k in tensor_keys):
                 info["algo"] = "lokr"
+            elif any(".oft_blocks" in k for k in tensor_keys):
+                info["algo"] = "oft"
+            elif any(".p_layer." in k or ".q_layer." in k or k.endswith(".lambda_layer") for k in tensor_keys):
+                info["algo"] = "tlora"
 
         if info["algo"] == "lokr":
             if info["lokr_full_matrix"] is None:
@@ -1459,12 +1571,24 @@ def _inspect_safetensors(sf_path: str) -> dict:
 
         if info["rank"] is None:
             for k in tensor_keys:
-                if k.endswith(".lora_down.weight") or k.endswith(".hada_w1_b") or k.endswith(".lokr_w2_b"):
+                if k.endswith(".lora_down.weight") or k.endswith(".hada_w1_b") or k.endswith(".lokr_w2_b") or k.endswith(".p_layer.weight"):
                     shp = hdr[k].get("shape", [])
                     if len(shp) >= 2:
                         info["rank"] = int(shp[0])
                         break
-        if info["alpha"] is None and info["rank"] is not None:
+                elif k.endswith(".lambda_layer"):
+                    shp = hdr[k].get("shape", [])
+                    if shp:
+                        info["rank"] = int(shp[-1])
+                        break
+                elif k.endswith(".oft_blocks"):
+                    shp = hdr[k].get("shape", [])
+                    if shp:
+                        info["rank"] = int(shp[0])
+                        break
+        if info["alpha"] is None and info["algo"] == "oft":
+            info["alpha"] = 0.0
+        elif info["alpha"] is None and info["rank"] is not None:
             info["alpha"] = float(info["rank"])
     except Exception:
         pass
@@ -1595,26 +1719,32 @@ cloud_dataset_entries = []
 cloud_has_jsonl = False
 if cloud_subsets_summary:
     any_cloud_jsonl = any(os.path.isfile(os.path.join(workspace_data_root, sub_rec["folder"], "train.jsonl")) for sub_rec in cloud_subsets_summary)
+    any_cloud_custom_lw = any(abs(float(sub_rec.get("loss_weight", 1.0)) - 1.0) > 1e-6 for sub_rec in cloud_subsets_summary)
     if any_cloud_jsonl:
         cloud_has_jsonl = True
+    if any_cloud_jsonl or any_cloud_custom_lw:
         for sub_rec in cloud_subsets_summary:
             sub_dir_p = os.path.join(workspace_data_root, sub_rec["folder"])
             sub_jsonl = os.path.join(sub_dir_p, "train.jsonl")
             sub_weight = max(1, int(sub_rec.get("repeats", 1)))
+            sub_lw = round(max(0.05, min(5.0, float(sub_rec.get("loss_weight", 1.0)))), 3)
             if os.path.isfile(sub_jsonl):
-                cloud_dataset_entries.append({
+                c_ent = {
                     "source": "jsonl",
                     "path": sub_jsonl,
                     "weight": sub_weight,
-                })
+                }
             else:
-                cloud_dataset_entries.append({
+                c_ent = {
                     "source": "folder",
                     "path": sub_dir_p,
                     "weight": sub_weight,
                     "recursive": False,
                     "txt_as": "nl",
-                })
+                }
+            if abs(sub_lw - 1.0) > 1e-6:
+                c_ent["loss_weight"] = sub_lw
+            cloud_dataset_entries.append(c_ent)
     else:
         cloud_dataset_entries.append({
             "source": "kohya",
@@ -1642,17 +1772,32 @@ else:
             "txt_as": "nl",
         })
 
+has_trigger_head = bool(trigger_clean) or any(
+    bool(str(sr.get("trigger", "") or "").strip()) and sr.get("trigger") != "(None)"
+    for sr in (cloud_subsets_summary or [])
+)
+_cloud_tpl_p = os.path.join(trainer_dir, "src", "kohakumoss_data", "caption", "template.py")
+_cloud_supports_p_short = os.path.isfile(_cloud_tpl_p) and ("p_short" in Path(_cloud_tpl_p).read_text(encoding="utf-8", errors="ignore"))
+
 req_cap_tpl = str(getattr(args, "caption_template", "auto") or "auto").strip().lower()
 if req_cap_tpl == "mix" or (req_cap_tpl == "auto" and cloud_has_jsonl):
     effective_caption_tpl = "mix"
     p_nl_val = max(0.0, min(1.0, float(getattr(args, "caption_p_nl", 0.75))))
     cap_variants_val = max(1, int(getattr(args, "caption_variants", 4)))
+    nl_tpl_dict = {"template": "nl", "p_short": 0.35} if (_cloud_supports_p_short and cap_variants_val >= 2) else {"template": "nl"}
+    tags_tpl_dict = {
+        "template": "tags",
+        "keep_first": 1 if has_trigger_head else 0,
+        "underscores": False,
+        "shuffle": True,
+        "tag_dropout": 0.1,
+    }
     caption_cfg_str = (
         "CAPTION = {\n"
         '    "template": "mix",\n'
         f'    "p_nl": {p_nl_val},\n'
-        '    "nl": {"template": "nl"},\n'
-        '    "tags": {"template": "tags", "shuffle": True, "tag_dropout": 0.1},\n'
+        f'    "nl": {json.dumps(nl_tpl_dict, ensure_ascii=False)},\n'
+        f'    "tags": {json.dumps(tags_tpl_dict, ensure_ascii=False)},\n'
         "}"
     )
 else:
@@ -1660,6 +1805,17 @@ else:
     p_nl_val = 1.0
     cap_variants_val = 1
     caption_cfg_str = 'CAPTION = {\n    "template": "nl",\n}'
+
+resample_val = str(getattr(args, "resample", "lanczos") or "lanczos").strip().lower()
+if resample_val == "nearest":
+    _cloud_dec_p = os.path.join(trainer_dir, "src", "kohakumoss_data", "loader", "decode.py")
+    if not (os.path.isfile(_cloud_dec_p) and '"nearest"' in Path(_cloud_dec_p).read_text(encoding="utf-8", errors="ignore")):
+        print(" [Resample Guard] decode.py missing 'nearest' patch; falling back RESAMPLE -> 'box'.")
+        resample_val = "box"
+
+background_val = str(getattr(args, "background", "white") or "white").strip().lower()
+if background_val not in ("white", "gray", "black"):
+    background_val = "white"
 
 if effective_text_device == "cuda-ring":
     te_kwargs_str = 'TEXT_ENCODER_KWARGS = {"path": WEIGHTS, "device": "cuda", "plan": {"memory": "ring"}}'
@@ -1673,6 +1829,8 @@ WEIGHTS = "/tmp/models"
 
 DATASETS = {datasets_repr}
 RESOLUTION_MODE = "resize"
+RESAMPLE = "{resample_val}"
+BACKGROUND = "{background_val}"
 TARGET_AREA = {args.resolution} * {args.resolution}
 UPSCALE = "never"
 ASPECT_RANGE = (0.33, 3.0)
@@ -1796,6 +1954,9 @@ else:
 in_drop = max(0.0, min(0.99, float(args.input_dropout)))
 rank_drop = max(0.0, min(0.99, float(args.rank_dropout)))
 mod_drop = max(0.0, min(0.99, float(args.module_dropout)))
+if args.algo in ("oft", "tlora") and args.dora:
+    print(f" [Adapter Guard] ALGO='{args.algo}' does not support DoRA; forcing DORA=False.")
+    args.dora = False
 if args.dora and in_drop > 0.0:
     print(f" [DoRA Guard] DoRA disables input dropout; forcing input_dropout {in_drop} -> 0.0.")
     in_drop = 0.0
@@ -1803,6 +1964,8 @@ if args.dora and in_drop > 0.0:
 fp16_fix_kwargs_str = 'FP16_FIX_KWARGS = {"c": 1 / 16}' if fp16_fix_val == "online" else "FP16_FIX_KWARGS = {}"
 
 lokr_factor_val = int(args.lokr_factor)
+effective_alpha = args.alpha
+loraplus_val = max(1.0, float(args.loraplus_ratio))
 if args.algo == "loha":
     algo_kwargs_str = 'ALGO_KWARGS = {"use_tucker": False, "use_scalar": False, "rank_dropout_scale": False}'
 elif args.algo == "lokr":
@@ -1810,10 +1973,17 @@ elif args.algo == "lokr":
         f'ALGO_KWARGS = {{"factor": {lokr_factor_val}, "decompose_both": {bool(args.lokr_decompose_both)}, '
         f'"full_matrix": {bool(args.lokr_full_matrix)}, "use_tucker": False, "rank_dropout_scale": False}}'
     )
+elif args.algo == "oft":
+    algo_kwargs_str = 'ALGO_KWARGS = {"constraint": 0.0, "rescaled": False}'
+    effective_alpha = 0.0
+    loraplus_val = 1.0
+elif args.algo == "tlora":
+    _tl_min = max(1, min(int(args.rank), int(getattr(args, "tlora_min_rank", 1) or 1)))
+    _tl_alpha = max(0.1, float(getattr(args, "tlora_alpha", 1.0) or 1.0))
+    algo_kwargs_str = f'ALGO_KWARGS = {{"mask_min_rank": {_tl_min}, "mask_alpha": {_tl_alpha}}}'
 else:
     algo_kwargs_str = "ALGO_KWARGS = {}"
 dora_detach_val = True if args.dora else False
-loraplus_val = max(1.0, float(args.loraplus_ratio))
 
 train_cfg_content = f"""
 from kohakuengine import use_config
@@ -1849,7 +2019,7 @@ DROPOUT = {{"input": {in_drop}, "rank": {rank_drop}, "module": {mod_drop}}}
 PRESET = "{args.target_preset}"
 LORAPLUS_RATIO = {loraplus_val}
 DIM = {args.rank}
-ALPHA = {args.alpha}
+ALPHA = {effective_alpha}
 STEPS = {effective_steps}
 GRAD_ACC = {grad_acc_val}
 OPTIMIZER = "{args.optimizer}"
@@ -2106,7 +2276,7 @@ summary_data = {
     "repeats": args.repeats,
     "epochs": args.epochs,
     "rank": args.rank,
-    "alpha": args.alpha,
+    "alpha": effective_alpha,
     "algo": args.algo,
     "lokr_factor": lokr_factor_val,
     "lokr_full_matrix": bool(args.lokr_full_matrix),
@@ -2137,6 +2307,10 @@ summary_data = {
     "vram_preset": effective_preset,
     "memory_profile": resolved_profile_name,
     "resolution": args.resolution,
+    "resample": resample_val,
+    "background": background_val,
+    "tlora_min_rank": max(1, int(getattr(args, "tlora_min_rank", 1) or 1)),
+    "tlora_alpha": float(getattr(args, "tlora_alpha", 1.0) or 1.0),
     "precision": effective_precision,
     "base_precision": effective_base_prec,
     "grad_acc": grad_acc_val,

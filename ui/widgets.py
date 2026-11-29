@@ -99,6 +99,8 @@ class ToggleButton(tk.Label):
         self._font_family = font_family or c["font_family"]
         self._font_size = font_size
         self._hovered = False
+        self._disabled = False
+        self._disabled_text = None
 
         super().__init__(
             parent,
@@ -119,6 +121,13 @@ class ToggleButton(tk.Label):
         self.bind("<Destroy>", self._on_destroy)
         self._refresh_visual()
 
+    def set_disabled(self, disabled: bool, disabled_text: str = None):
+        """锁定或解锁开关控件并同步更新禁用态暗色视觉指示。"""
+        self._disabled = bool(disabled)
+        self._disabled_text = disabled_text
+        self.configure(cursor="arrow" if self._disabled else "hand2")
+        self._refresh_visual()
+
     def _on_destroy(self, event=None):
         if event is None or event.widget is self:
             try:
@@ -127,6 +136,8 @@ class ToggleButton(tk.Label):
                 pass
 
     def _on_click(self, _event=None):
+        if self._disabled:
+            return
         self.variable.set(not bool(self.variable.get()))
         if self._command:
             self._command()
@@ -141,6 +152,16 @@ class ToggleButton(tk.Label):
 
     def _refresh_visual(self):
         c = PALETTE
+        if self._disabled:
+            label = self._disabled_text or self._text_off
+            self.configure(
+                text=f"◌ {label}",
+                bg=self._off_bg,
+                fg=c["text_sub"],
+                highlightbackground=c["border"],
+                font=(self._font_family, self._font_size),
+            )
+            return
         active = bool(self.variable.get())
         if active:
             base = self._on_bg

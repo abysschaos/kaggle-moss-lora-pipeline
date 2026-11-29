@@ -3,12 +3,15 @@
 import ast
 import datetime
 import http.server
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import zipfile
@@ -24,6 +27,7 @@ from core import (
     build_cloud_config_payload,
     cleanup_workspace_staging,
     derive_interactive_kernel_slug,
+    detect_system_proxy_url,
     diagnose_kaggle_queue_blockers,
     extract_kaggle_outputs_from_dir,
     fetch_kaggle_kernel_status,
@@ -43,6 +47,29 @@ from core import (
     upload_zip_to_external_mirrors,
     validate_training_params,
 )
+
+
+def _make_fake_popen(handler):
+    """构造与 _run_curl_upload_with_progress 兼容的 Popen 替身工厂。"""
+
+    def _popen(cmd, **kwargs):
+        res = handler(cmd, **kwargs)
+        rc = getattr(res, "returncode", 0)
+        out_txt = getattr(res, "stdout", "") or ""
+        err_txt = getattr(res, "stderr", "") or ""
+        out_bytes = out_txt.encode("utf-8") if isinstance(out_txt, str) else out_txt
+        err_bytes = err_txt.encode("utf-8") if isinstance(err_txt, str) else err_txt
+
+        proc = mock.Mock()
+        proc.pid = 42424
+        proc.stdout = io.BytesIO(out_bytes)
+        proc.stderr = io.BytesIO(err_bytes)
+        proc.returncode = rc
+        proc.poll.return_value = rc
+        proc.wait.return_value = rc
+        return proc
+
+    return _popen
 
 
 def _sample_cleaned_and_raw(data_dir: Path, multi_subset: bool = False, subsets: list = None):
@@ -337,7 +364,8 @@ class ExternalUrlFlowTests(unittest.TestCase):
 
             cleaned, raw = _sample_cleaned_and_raw(ds)
             fake_put = mock.Mock(returncode=0, stdout="\n__HTTP_CODE__:200\n", stderr="")
-            with mock.patch("core.kaggle_bridge.subprocess.run", return_value=fake_put) as m_run:
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value="http://127.0.0.1:7890"), \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=_make_fake_popen(lambda *_a, **_k: fake_put)) as m_popen:
                 ok, signed_url, stats = upload_dataset_to_cloudflare_r2(
                     raw,
                     {
@@ -353,9 +381,12 @@ class ExternalUrlFlowTests(unittest.TestCase):
             self.assertTrue(ok, signed_url)
             self.assertIn("X-Amz-Signature=", signed_url)
             self.assertEqual(stats["r2_bucket"], "my-bucket")
-            put_cmd = m_run.call_args[0][0]
+            put_cmd = m_popen.call_args[0][0]
             self.assertIn("-X", put_cmd)
             self.assertIn("PUT", put_cmd)
+            self.assertIn("-4", put_cmd)
+            self.assertIn("-x", put_cmd)
+            self.assertIn("http://127.0.0.1:7890", put_cmd)
 
             kdir, kinfo = stage_kernel_bundle(
                 cleaned,
@@ -383,6 +414,9 @@ class ExternalUrlFlowTests(unittest.TestCase):
                 def __init__(self, token=None):
                     captured["token"] = token
 
+                def whoami(self):
+                    return {"name": "mockuser"}
+
                 def create_repo(self, **kwargs):
                     captured["create_repo"] = kwargs
 
@@ -401,16 +435,34 @@ class ExternalUrlFlowTests(unittest.TestCase):
                     private=True,
                     stage_root=root / "hf_stage",
                 )
-            self.assertTrue(ok, repo_out)
-            self.assertEqual(repo_out, "alice/my-private-style")
-            self.assertEqual(stats["images"], 1)
-            self.assertEqual(captured["token"], "hf_test_write_tok")
-            self.assertEqual(captured["create_repo"]["repo_type"], "dataset")
+                self.assertTrue(ok, repo_out)
+                self.assertEqual(repo_out, "alice/my-private-style")
+                self.assertEqual(stats["images"], 1)
+                self.assertEqual(captured["token"], "hf_test_write_tok")
+                self.assertEqual(captured["create_repo"]["repo_type"], "dataset")
+                self.assertTrue(captured["create_repo"]["private"])
+                self.assertTrue(captured["create_repo"]["exist_ok"])
+                self.assertEqual(captured["upload_folder"]["path_in_repo"], "v1_subset")
+                self.assertIn("images/sample_0001.jpg", captured["files"])
+                self.assertIn("images/sample_0001.txt", captured["files"])
+
+                # 仓库框留空时自动从 Token 反查用户名并创建 <username>/moss-lora-datasets + <lora_name> 子目录
+                captured.clear()
+                ok2, repo_out2, stats2 = upload_dataset_to_hf_repo(
+                    raw,
+                    repo_id="",
+                    hf_token="hf_test_write_tok",
+                    subdir="",
+                    private=True,
+                    stage_root=root / "hf_stage_auto",
+                )
+            self.assertTrue(ok2, repo_out2)
+            self.assertEqual(repo_out2, "mockuser/moss-lora-datasets")
+            self.assertEqual(stats2["repo_id"], "mockuser/moss-lora-datasets")
+            self.assertEqual(stats2["subdir"], "test-ext-style")
+            self.assertEqual(captured["create_repo"]["repo_id"], "mockuser/moss-lora-datasets")
             self.assertTrue(captured["create_repo"]["private"])
-            self.assertTrue(captured["create_repo"]["exist_ok"])
-            self.assertEqual(captured["upload_folder"]["path_in_repo"], "v1_subset")
-            self.assertIn("images/sample_0001.jpg", captured["files"])
-            self.assertIn("images/sample_0001.txt", captured["files"])
+            self.assertEqual(captured["upload_folder"]["path_in_repo"], "test-ext-style")
 
     def test_5_mirror_rotation_parsers_exclude_x0at(self):
         with tempfile.TemporaryDirectory() as td:
@@ -435,7 +487,8 @@ class ExternalUrlFlowTests(unittest.TestCase):
                     return mock.Mock(returncode=0, stdout='{"status":"success","data":{"url":"https://tmpfiles.org/999/pack.zip"}}', stderr="")
                 return mock.Mock(returncode=1, stdout="", stderr="unknown")
 
-            with mock.patch("core.kaggle_bridge.subprocess.run", side_effect=_fake_subproc):
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value="http://127.0.0.1:7890"), \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=_make_fake_popen(_fake_subproc)):
                 ok, combined, mirrors = upload_zip_to_external_mirrors(zpath, max_mirrors=6)
             self.assertTrue(ok, combined)
             self.assertEqual(len(mirrors), 5)
@@ -444,6 +497,14 @@ class ExternalUrlFlowTests(unittest.TestCase):
                 ["temp.sh", "filebin.net", "transfer.whalebone.io", "trystocare.com", "tmpfiles.org"],
             )
             self.assertFalse(any("x0.at" in u for u in called_urls))
+            filebin_cmds = [u for u in called_urls if "filebin.net" in u]
+            self.assertEqual(len(filebin_cmds), 1)
+            self.assertIn(" -T ", filebin_cmds[0])
+            self.assertNotIn("--data-binary", filebin_cmds[0])
+            self.assertIn("-4", filebin_cmds[0])
+            self.assertIn("-x http://127.0.0.1:7890", filebin_cmds[0])
+            self.assertIn("--speed-limit 20480", filebin_cmds[0])
+            self.assertIn("--speed-time 20", filebin_cmds[0])
 
     def test_external_mirrors_default_stops_after_first_success_and_falls_back(self):
         with tempfile.TemporaryDirectory() as td:
@@ -459,7 +520,8 @@ class ExternalUrlFlowTests(unittest.TestCase):
                 calls_1.append(joined)
                 return mock.Mock(returncode=0, stdout="https://temp.sh/FirstOk/pack.zip\n", stderr="")
 
-            with mock.patch("core.kaggle_bridge.subprocess.run", side_effect=_first_ok):
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value=""), \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=_make_fake_popen(_first_ok)):
                 ok1, url1, mirrors1 = upload_zip_to_external_mirrors(zpath)
             self.assertTrue(ok1, url1)
             self.assertEqual(len(calls_1), 1)
@@ -481,7 +543,8 @@ class ExternalUrlFlowTests(unittest.TestCase):
                     return mock.Mock(returncode=0, stdout='{"bin":{"id":"moss-9988"}}', stderr="")
                 return mock.Mock(returncode=1, stdout="", stderr="should not run")
 
-            with mock.patch("core.kaggle_bridge.subprocess.run", side_effect=_second_ok):
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value=""), \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=_make_fake_popen(_second_ok)):
                 ok2, url2, mirrors2 = upload_zip_to_external_mirrors(zpath, on_log=logs_2.append)
             self.assertTrue(ok2, url2)
             self.assertEqual(len(calls_2), 2)
@@ -504,7 +567,8 @@ class ExternalUrlFlowTests(unittest.TestCase):
                 calls_3.append(" ".join(str(x) for x in cmd))
                 return mock.Mock(returncode=0, stdout="https://temp.sh/DsOne/test.zip\n", stderr="")
 
-            with mock.patch("core.kaggle_bridge.subprocess.run", side_effect=_ds_first_ok):
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value=""), \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=_make_fake_popen(_ds_first_ok)):
                 ok3, url3, stats3 = upload_external_dataset(raw, dataset_slug="single-stop", stage_root=Path(td) / "stg")
             self.assertTrue(ok3, url3)
             self.assertEqual(len(calls_3), 1)
@@ -623,7 +687,8 @@ class ExternalUrlFlowTests(unittest.TestCase):
             self.assertEqual(list(stage_root.glob("*.zip")), [])
 
             fake_put = mock.Mock(returncode=0, stdout="\n__HTTP_CODE__:200\n", stderr="")
-            with mock.patch("core.kaggle_bridge.subprocess.run", return_value=fake_put):
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value=""), \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=_make_fake_popen(lambda *_a, **_k: fake_put)):
                 ok_r2, _url_r2, _ = upload_dataset_to_cloudflare_r2(
                     raw,
                     {"account_id": "a", "access_key_id": "b", "secret_access_key": "c", "bucket": "bkt"},
@@ -855,6 +920,205 @@ class ExternalUrlFlowTests(unittest.TestCase):
             m_sleep_nt.assert_not_called()
             self.assertEqual(m_sub_nt.call_count, 1)
             m_curl_nt.assert_not_called()
+
+    def test_detect_system_proxy_and_curl_progress_and_cancel_abort(self):
+        # 1) 环境变量优先、其次 urllib.request.getproxies()、裸 host:port 自动补全 http://
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "127.0.0.1:7890"}, clear=True):
+            self.assertEqual(detect_system_proxy_url(), "http://127.0.0.1:7890")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("core.kaggle_bridge.urllib.request.getproxies", return_value={"http": "http://127.0.0.1:7897", "https": "127.0.0.1:7897"}):
+            self.assertEqual(detect_system_proxy_url(), "http://127.0.0.1:7897")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("core.kaggle_bridge.urllib.request.getproxies", return_value={}):
+            self.assertEqual(detect_system_proxy_url(), "")
+
+        # 2) 解析 curl stderr 进度行并实时回调 on_log
+        from core.kaggle_bridge import _run_curl_upload_with_progress
+
+        curl_prog = (
+            "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\r"
+            "                                 Dload  Upload   Total   Spent    Left  Speed\r"
+            " 50  100M    0     0   50 50.0M      0  10.0M  0:00:10  0:00:05  0:00:05 12.5M\r"
+        )
+        prog_logs = []
+        with mock.patch(
+            "core.kaggle_bridge.subprocess.Popen",
+            side_effect=_make_fake_popen(lambda *_a, **_k: mock.Mock(returncode=0, stdout="ok", stderr=curl_prog)),
+        ):
+            res = _run_curl_upload_with_progress(
+                ["curl", "-S", "https://example.com"],
+                label="filebin.net",
+                total_bytes=100 * 1024 * 1024,
+                on_log=prog_logs.append,
+            )
+        self.assertEqual(res.returncode, 0)
+        self.assertTrue(any("[上传进度] filebin.net: 50%" in s and "12.5M/s" in s for s in prog_logs), prog_logs)
+
+        # 3) 中途触发 cancel_event 时强杀进程且严禁顺延下一镜像
+        with tempfile.TemporaryDirectory() as td:
+            zpath = Path(td) / "pack.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("hello.txt", "ok")
+
+            cancel_ev = threading.Event()
+            attempted = []
+            seen_procs = []
+
+            class _SlowPopen:
+                def __init__(self, cmd, **kwargs):
+                    attempted.append(" ".join(str(x) for x in cmd))
+                    self.pid = 98765
+                    self.stdout = io.BytesIO(b"")
+                    self.stderr = io.BytesIO(b"")
+                    self._killed = False
+
+                def poll(self):
+                    return -99 if self._killed else None
+
+                def kill(self):
+                    self._killed = True
+
+                def wait(self, timeout=None):
+                    return -99
+
+            def _trigger_cancel_later():
+                time.sleep(0.1)
+                cancel_ev.set()
+
+            threading.Thread(target=_trigger_cancel_later, daemon=True).start()
+            with mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value=""), \
+                 mock.patch("core.kaggle_bridge.force_kill_process_tree") as m_kill, \
+                 mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=lambda *a, **kw: _SlowPopen(*a, **kw)):
+                ok, err, mirrors = upload_zip_to_external_mirrors(
+                    zpath, cancel_event=cancel_ev, on_proc=seen_procs.append
+                )
+            self.assertFalse(ok)
+            self.assertIn("手动停止", err)
+            self.assertEqual(mirrors, [])
+            self.assertEqual(len(attempted), 1)
+            m_kill.assert_called_with(98765)
+            self.assertIsNotNone(seen_procs[0])
+            self.assertIsNone(seen_procs[-1])
+
+    def test_gui_stop_upload_button_state_and_cancel_handler(self):
+        import tkinter as tk
+        from ui.app import ModernLocalTrainerGUI
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No GUI display available: {exc}")
+            return
+
+        root.withdraw()
+        app = None
+        try:
+            with mock.patch("ui.app.save_local_config"), mock.patch("ui.app.messagebox.showinfo"):
+                app = ModernLocalTrainerGUI(root)
+                self.assertEqual(str(app.btn_cloud_stop_upload.cget("state")), "disabled")
+
+                app._cloud_cancel_event = threading.Event()
+                fake_proc = mock.Mock(pid=77889)
+                app._register_cloud_proc(fake_proc)
+                app._set_cloud_busy(True)
+                self.assertEqual(str(app.btn_cloud_stop_upload.cget("state")), "normal")
+
+                with mock.patch("ui.app.force_kill_process_tree") as m_kill_tree:
+                    app.cloud_stop_active_upload()
+                self.assertTrue(app._cloud_cancel_event.is_set())
+                m_kill_tree.assert_called_once_with(77889)
+                fake_proc.kill.assert_called_once()
+                self.assertEqual(str(app.btn_cloud_stop_upload.cget("state")), "disabled")
+
+                app._set_cloud_busy(False)
+                self.assertEqual(str(app.btn_cloud_stop_upload.cget("state")), "disabled")
+                root.update_idletasks()
+        finally:
+            if app is not None:
+                app._closing = True
+                for job_attr in ("_ui_queue_job", "_dirty_check_job", "_cloud_poll_job"):
+                    job = getattr(app, job_attr, None)
+                    if job is not None:
+                        try:
+                            root.after_cancel(job)
+                        except Exception:
+                            pass
+                try:
+                    app.monitor.stop_metrics_polling()
+                except Exception:
+                    pass
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_hf_upload_survives_pythonw_none_std_streams_and_propagates_proxy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = root / "ds"
+            ds.mkdir()
+            (ds / "sample.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"c" * 64)
+            (ds / "sample.txt").write_text("clean portrait", encoding="utf-8")
+            _, raw = _sample_cleaned_and_raw(ds)
+
+            observed = {}
+
+            class _FakeTtyHfApi:
+                def __init__(self, token=None):
+                    observed["token"] = token
+
+                def whoami(self):
+                    observed["whoami_isatty"] = (sys.stdout.isatty(), sys.stderr.isatty())
+                    return {"name": "pywuser"}
+
+                def create_repo(self, **kwargs):
+                    observed["create_isatty"] = (sys.stdout.isatty(), sys.stderr.isatty())
+                    observed["create_repo"] = kwargs
+
+                def upload_folder(self, **kwargs):
+                    observed["upload_isatty"] = (sys.stdout.isatty(), sys.stderr.isatty())
+                    sys.stderr.write("progress line\n")
+                    sys.stderr.flush()
+                    observed["upload_env"] = {
+                        "HF_HUB_DISABLE_PROGRESS_BARS": os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS"),
+                        "HTTP_PROXY": os.environ.get("HTTP_PROXY"),
+                        "HTTPS_PROXY": os.environ.get("HTTPS_PROXY"),
+                    }
+                    observed["upload_folder"] = kwargs
+
+            fake_hf_mod = types.ModuleType("huggingface_hub")
+            fake_hf_mod.HfApi = _FakeTtyHfApi
+
+            with (
+                mock.patch.object(sys, "stdout", None),
+                mock.patch.object(sys, "stderr", None),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("core.kaggle_bridge.detect_system_proxy_url", return_value="http://127.0.0.1:7890"),
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}),
+            ):
+                ok, repo_out, stats = upload_dataset_to_hf_repo(
+                    raw,
+                    repo_id="",
+                    hf_token="hf_test_pyw_token",
+                    stage_root=root / "hf_stage",
+                )
+                self.assertIsNone(sys.stdout)
+                self.assertIsNone(sys.stderr)
+
+            self.assertTrue(ok, repo_out)
+            self.assertEqual(repo_out, "pywuser/moss-lora-datasets")
+            self.assertEqual(observed["whoami_isatty"], (False, False))
+            self.assertEqual(observed["create_isatty"], (False, False))
+            self.assertEqual(observed["upload_isatty"], (False, False))
+            self.assertEqual(
+                observed["upload_env"],
+                {
+                    "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+                    "HTTP_PROXY": "http://127.0.0.1:7890",
+                    "HTTPS_PROXY": "http://127.0.0.1:7890",
+                },
+            )
+            self.assertEqual(stats.get("repo_id"), "pywuser/moss-lora-datasets")
 
 
 if __name__ == "__main__":

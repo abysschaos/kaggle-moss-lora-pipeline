@@ -40,6 +40,7 @@ from core import (
     compute_profile_diff,
     count_images_in_dir,
     create_continue_task_profile,
+    delete_hf_token,
     delete_kaggle_kernel,
     delete_task_profile,
     derive_interactive_kernel_slug,
@@ -58,6 +59,7 @@ from core import (
     force_kill_process_tree,
     format_profile_summary,
     generate_apply_update_script,
+    get_hf_token_path,
     get_preset_by_id,
     get_safe_ascii_cache_env,
     import_kaggle_json,
@@ -75,9 +77,12 @@ from core import (
     probe_python_runtime,
     pull_and_extract_kaggle_outputs,
     push_kaggle_kernel,
+    read_hf_token,
     read_kaggle_credentials,
     read_r2_credentials,
     recommend_save_every_and_ema,
+    record_profile_kaggle_project,
+    remove_profile_kaggle_project,
     rename_task_profile,
     request_graceful_pause,
     rescue_latest_weights,
@@ -90,6 +95,8 @@ from core import (
     sanitize_external_dataset_url,
     sanitize_kaggle_slug,
     sanitize_profile_config,
+    sanitize_profile_id,
+    save_hf_token,
     save_kaggle_credentials,
     save_local_config,
     save_r2_credentials,
@@ -166,6 +173,7 @@ class ModernLocalTrainerGUI:
         self.font_family = c["font_family"]
 
         apply_dark_theme(self.root)
+        self.root.report_callback_exception = self._handle_tk_callback_exception
 
         self.is_training = False
         self.process = None
@@ -363,8 +371,10 @@ class ModernLocalTrainerGUI:
         self.var_hf_dataset_repo = tk.StringVar(value=str(saved_cfg.get("hf_dataset_repo", "") or "").strip())
         self.var_hf_dataset_subdir = tk.StringVar(value=str(saved_cfg.get("hf_dataset_subdir", "") or "").strip())
         self.var_hf_upload_local = tk.BooleanVar(value=bool(saved_cfg.get("hf_upload_local", True)))
-        # HF Access Token 仅驻留内存，绝不序列化写入 local_config.json 或导出包
-        self.var_hf_token = tk.StringVar(value="")
+        # HF Access Token 仅存官方标准路径 ~/.cache/huggingface/token 或内存，绝不写入 local_config.json / 任务档案
+        hf_snap = read_hf_token()
+        self.var_hf_token = tk.StringVar(value=str(hf_snap.get("token", "") or "").strip())
+        self.var_hf_token_status = tk.StringVar(value="")
 
         # Cloudflare R2 对象存储变量（Secret 仅保存在 ~/.kaggle/r2_credentials.json，绝不写入 local_config.json）
         r2_snap = read_r2_credentials()
@@ -405,6 +415,8 @@ class ModernLocalTrainerGUI:
         self.var_profile_cat_filter = tk.StringVar(value="全部类型")
         self.var_profile_count_stat = tk.StringVar(value="共 0 份档案")
         self.var_profile_detail_title = tk.StringVar(value="📄 档案详情透视")
+        self.var_profile_kproj_title = tk.StringVar(value="☁️ 关联 Kaggle 训练项目页面（推送成功自动登记）")
+        self._profile_kproj_rows = {}
 
         # 变量联动监听（受 _suppress_var_traces 保护，避免切换档案时中途触发局部联动覆写）
         self.var_lora_name.trace_add("write", lambda *_: self._on_lora_name_changed())
@@ -426,6 +438,7 @@ class ModernLocalTrainerGUI:
         self.recalculate_math()
         self.refresh_cloud_sync_summary()
         self._restore_active_profile_state()
+        self._refresh_hf_token_status(hf_snap)
         self.refresh_profile_list(select_id=self.active_profile_id or None)
         self._bind_dirty_check_traces()
         self._update_active_profile_bar()
@@ -1043,7 +1056,7 @@ class ModernLocalTrainerGUI:
                 btn.set_colors(base_bg, base_fg, hover_bg, active_bg)
 
     def apply_preset(self, preset_id: str):
-        """应用 core.presets 中声明的 8 套场景预设，并按当前目标算力自动派生 cloud/local 参数与同步联动。"""
+        """应用 core.presets 中声明的 9 套场景预设，并按当前目标算力自动派生 cloud/local 参数与同步联动。"""
         preset = get_preset_by_id(preset_id)
         if not preset:
             return
@@ -2634,11 +2647,59 @@ class ModernLocalTrainerGUI:
         except Exception:
             return 540
 
+    def _refresh_hf_token_status(self, snapshot: dict = None):
+        """刷新 Tab 4 Hugging Face Token 持久化状态提示。"""
+        snap = snapshot if snapshot is not None else read_hf_token()
+        if snap.get("has_token"):
+            self.var_hf_token_status.set(
+                f"✅ 本机已配置 HF Token（{snap.get('token_masked', '****')} · 来源：{snap.get('source', get_hf_token_path())}），"
+                "下次启动自动免填；绝不写入 local_config.json 或任务档案。"
+            )
+        else:
+            self.var_hf_token_status.set(
+                f"💡 填入 HF Token 后可点上方【💾 保存 Token】固定存入 {snap.get('path', get_hf_token_path())}，免去每次重复填写或新建。"
+            )
+
+    def save_hf_token_ui(self):
+        """将当前输入的 HF Access Token 安全保存到官方标准路径 ~/.cache/huggingface/token。"""
+        tok = self.var_hf_token.get().strip()
+        ok, msg = save_hf_token(tok)
+        self._refresh_hf_token_status()
+        if ok:
+            self.monitor.log(f"[Hugging Face] {msg}\n")
+            messagebox.showinfo("HF Token 保存成功", msg)
+        else:
+            messagebox.showwarning("无法保存 HF Token", msg)
+
+    def clear_hf_token_ui(self):
+        """清除本机已保存的 HF Token 缓存文件及输入框内容。"""
+        snap = read_hf_token()
+        if snap.get("exists"):
+            if not messagebox.askyesno(
+                "确认清除 HF Token",
+                f"确定移除本机保存的 HF Token 文件吗？\n\n路径：{snap.get('path')}\n移除后需重新粘贴 Token 才能自动上传私有数据集。",
+                default="no",
+            ):
+                return
+        ok, msg = delete_hf_token()
+        self.var_hf_token.set("")
+        self._refresh_hf_token_status()
+        if ok:
+            self.monitor.log(f"[Hugging Face] {msg}\n")
+            messagebox.showinfo("已清除 HF Token", msg)
+        else:
+            messagebox.showerror("清除失败", msg)
+
     def _validate_hf_repo_ui(self, require_token: bool = False):
         """校验并规范化 Hugging Face 数据集仓库输入；自动上传模式下支持仓库留空（按 Token 自动建库）。返回 (repo_id, subdir, token) 或 None。"""
         repo = normalize_hf_dataset_repo(self.var_hf_dataset_repo.get())
         subdir = self.var_hf_dataset_subdir.get().strip().strip("/")
         token = self.var_hf_token.get().strip()
+        if not token:
+            fallback_tok = read_hf_token().get("token", "")
+            if fallback_tok:
+                token = fallback_tok
+                self.var_hf_token.set(token)
         if require_token:
             if not token:
                 messagebox.showwarning(
@@ -3321,6 +3382,16 @@ class ModernLocalTrainerGUI:
             on_log=log_cb,
         )
         if ok:
+            self._enqueue_ui(
+                lambda kid=info["kernel_id"], u=url, ln=cleaned.get("lora_name", ""), acc=cloud_opts.get("accelerator", ""): self._record_active_profile_kaggle_project(
+                    kernel_id=kid,
+                    url=u,
+                    lora_name=ln,
+                    mode="batch",
+                    accelerator=acc,
+                    status="QUEUED",
+                )
+            )
             self._enqueue_ui(lambda m=msg, p=queued_prefix: self.var_cloud_job_status.set(f"{p}{m}"))
             self._enqueue_ui(
                 lambda u=url, m=msg, t=success_title, body=success_summary: messagebox.showinfo(
@@ -3666,6 +3737,16 @@ class ModernLocalTrainerGUI:
             if ok:
                 accel_lbl = ctx["cloud_opts"]["accelerator"]
                 blocker_line = f"\n\n⚠️ 检测到同账号有其它占槽任务：{diag['hint']}" if diag.get("hint") else ""
+                self._enqueue_ui(
+                    lambda kid=nb_id, u=url, ln=ctx["cleaned"].get("lora_name", ""), acc=accel_lbl: self._record_active_profile_kaggle_project(
+                        kernel_id=kid,
+                        url=u,
+                        lora_name=ln,
+                        mode="interactive",
+                        accelerator=acc,
+                        status="QUICK_SAVE",
+                    )
+                )
                 self._enqueue_ui(lambda k=nb_id: self.var_cloud_job_status.set(f"🟢 免排队交互 Notebook 已保存：{k}（请在网页点击 Run All）"))
                 self._enqueue_ui(lambda u=url: webbrowser.open(u))
                 self._enqueue_ui(
@@ -3833,6 +3914,7 @@ class ModernLocalTrainerGUI:
             log_cb = lambda s: self._enqueue_ui(lambda txt=s: self.monitor.log(txt))
             ok, msg = delete_kaggle_kernel(kn_id, cli_info=self._kaggle_cli_info, on_log=log_cb)
             if ok:
+                self._enqueue_ui(lambda kid=kn_id: self._remove_active_profile_kaggle_project_if_present(kid))
                 self._enqueue_ui(lambda m=msg: self.var_cloud_job_status.set(f"🗑️ {m}"))
                 self._enqueue_ui(lambda m=msg: messagebox.showinfo("删除成功", m))
             else:
@@ -4351,7 +4433,49 @@ class ModernLocalTrainerGUI:
                 return rec
         return None
 
+    def _render_profile_kaggle_projects(self, record):
+        """刷新 Tab 5【关联 Kaggle 训练项目页面】Treeview 与计数标题。"""
+        if not hasattr(self, "profile_kproj_tree"):
+            return
+        self._profile_kproj_rows = {}
+        for iid in self.profile_kproj_tree.get_children():
+            self.profile_kproj_tree.delete(iid)
+
+        if not record:
+            self.var_profile_kproj_title.set("☁️ 关联 Kaggle 训练项目页面（请先选中一份任务档案）")
+            return
+
+        kprojs = list(record.get("kaggle_projects") or [])
+        self.var_profile_kproj_title.set(
+            f"☁️ 档案「{record.get('name', '')}」关联的 Kaggle 训练项目页面（共 {len(kprojs)} 个）"
+        )
+        for idx, kp in enumerate(kprojs):
+            kid = str(kp.get("kernel_id", "") or "").strip()
+            if not kid:
+                continue
+            mode_lbl = "⚡ 交互Notebook" if kp.get("mode") == "interactive" else "🚀 后台批处理"
+            t_lbl = str(kp.get("pushed_at") or "").replace("T", " ").rstrip("Z")[:16] or "-"
+            iid = f"{record.get('id', 'p')}::{idx}::{kid}"
+            self._profile_kproj_rows[iid] = dict(kp)
+            self.profile_kproj_tree.insert(
+                "",
+                tk.END,
+                iid=iid,
+                values=(
+                    kid,
+                    kp.get("lora_name", "") or "-",
+                    mode_lbl,
+                    t_lbl,
+                    kp.get("url", ""),
+                ),
+            )
+        kids = self.profile_kproj_tree.get_children()
+        if kids:
+            self.profile_kproj_tree.selection_set(kids[0])
+            self.profile_kproj_tree.focus(kids[0])
+
     def _render_profile_detail(self, record):
+        self._render_profile_kaggle_projects(record)
         if not hasattr(self, "profile_detail_text"):
             return
         self.profile_detail_text.config(state=tk.NORMAL)
@@ -4360,7 +4484,7 @@ class ModernLocalTrainerGUI:
             self.var_profile_detail_title.set("📄 档案详情透视")
             self.profile_detail_text.insert(
                 "1.0",
-                "当前暂无选中档案。点击上方【➕ 新建任务档案】可将当前配置保存为独立任务，或基于 8 套黄金预设快速创建新模板。",
+                f"当前暂无选中档案。点击上方【➕ 新建任务档案】可将当前配置保存为独立任务，或基于 {len(PRESETS)} 套黄金预设快速创建新模板。",
             )
         else:
             sm = format_profile_summary(record)
@@ -4663,6 +4787,19 @@ class ModernLocalTrainerGUI:
         self.monitor.log(f"[任务档案] 已覆盖保存至「{updated['name']}」\n")
         messagebox.showinfo("保存成功", f"已将当前参数保存至档案「{updated['name']}」并设为当前激活任务。")
 
+    def _handle_tk_callback_exception(self, exc, val, tb):
+        """兜底捕获 Tkinter UI 回调中未处理异常，写入日志并弹窗提示（防 pythonw 无控制台下静默失灵）。"""
+        err_text = "".join(traceback.format_exception(exc, val, tb))
+        try:
+            if hasattr(self, "monitor") and self.monitor is not None:
+                self.monitor.log(f"[界面回调异常]\n{err_text}\n")
+        except Exception:
+            pass
+        try:
+            messagebox.showerror("界面操作异常", f"执行界面操作时发生异常：\n{val}", parent=self.root)
+        except Exception:
+            pass
+
     def _create_themed_dialog(self, title: str, geometry: str) -> tk.Toplevel:
         dlg = tk.Toplevel(self.root)
         dlg.title(title)
@@ -4681,7 +4818,8 @@ class ModernLocalTrainerGUI:
 
     def open_create_profile_dialog(self, default_source: str = "current"):
         """弹出新建任务档案弹窗（支持从当前参数保存 / 基于黄金预设+算力创建 / 复制已有档案）。"""
-        dlg = self._create_themed_dialog("➕ 新建 / 另存任务档案", "560x455")
+        dlg = self._create_themed_dialog("➕ 新建 / 另存任务档案", "640x490")
+        dlg.minsize(620, 460)
         body = tk.Frame(dlg, bg=self.card_bg, padx=14, pady=12)
         body.pack(fill=tk.BOTH, expand=True)
         body.columnconfigure(1, weight=1)
@@ -4748,18 +4886,23 @@ class ModernLocalTrainerGUI:
             else:
                 preset_row.grid_remove()
                 copy_row.grid_remove()
+            dlg.update_idletasks()
+            req_w = max(dlg.winfo_width(), 640)
+            req_h = dlg.winfo_reqheight()
+            if req_h > dlg.winfo_height():
+                dlg.geometry(f"{req_w}x{req_h}")
 
         SegmentedSelector(
             src_frame,
             variable=v_source,
             options=[
-                ("current", "保存当前控制台参数", self.accent_green),
-                ("preset", "基于 8 套黄金预设", self.accent_blue),
+                ("current", "保存当前参数", self.accent_green),
+                ("preset", f"基于 {len(PRESETS)} 套黄金预设", self.accent_blue),
                 ("copy", "复制已有档案", self.accent_purple),
             ],
             command=_toggle_src_rows,
+            padx=8,
         ).pack(fill=tk.X)
-        _toggle_src_rows()
 
         tk.Label(body, text="任务备注:", bg=self.card_bg, fg=self.text_main, font=(self.font_family, 9)).grid(row=6, column=0, sticky="w", pady=4)
         tk.Entry(body, textvariable=v_notes, bg=self.input_bg, fg=self.text_main, insertbackground=self.text_main, relief=tk.FLAT).grid(row=6, column=1, sticky="ew", padx=(8, 0), pady=4)
@@ -4783,49 +4926,54 @@ class ModernLocalTrainerGUI:
         ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         def _submit():
-            name = v_name.get().strip()
-            if not name:
-                messagebox.showerror("名称不能为空", "请填写任务档案名称。", parent=dlg)
-                return
-            cat_key = next((k for k, lbl in cat_choices if lbl == v_cat.get()), "custom")
-            src_mode = v_source.get()
-            chosen_preset_id = getattr(self, "_active_preset_id", None) or ""
-
-            if src_mode == "preset":
-                chosen_preset_id = v_preset.get().split("|", 1)[0].strip()
-                cfg = build_config_from_preset(
-                    chosen_preset_id,
-                    v_preset_compute.get(),
-                    self._collect_raw_params(),
-                    lora_name=sanitize_profile_id(name, "my_moss_lora") if v_sync_lora.get() else "",
-                )
-            elif src_mode == "copy":
-                if not all_existing:
-                    messagebox.showerror("暂无档案", "当前档案库为空，请选择“保存当前控制台参数”或“基于 8 套黄金预设”。", parent=dlg)
+            try:
+                name = v_name.get().strip()
+                if not name:
+                    messagebox.showerror("名称不能为空", "请填写任务档案名称。", parent=dlg)
                     return
-                src_id = v_copy_src.get().split("|", 1)[0].strip()
-                src_rec = load_task_profile(src_id, self.profiles_dir)
-                cfg = dict(src_rec["config"])
-                chosen_preset_id = src_rec.get("preset_id", "")
-            else:
-                cfg = self._collect_raw_params()
+                cat_key = next((k for k, lbl in cat_choices if lbl == v_cat.get()), "custom")
+                src_mode = v_source.get()
+                chosen_preset_id = getattr(self, "_active_preset_id", None) or ""
 
-            if v_sync_lora.get() and src_mode != "preset":
-                safe_lora = sanitize_profile_id(name, fallback=cfg.get("lora_name", "my_moss_lora"))
-                cfg["lora_name"] = safe_lora
-                cfg["kaggle_dataset_slug"] = sanitize_kaggle_slug(f"{safe_lora}-data", prefix="moss-data")
-                cfg["kaggle_kernel_slug"] = sanitize_kaggle_slug(f"{safe_lora}-train", prefix="moss-train")
+                if src_mode == "preset":
+                    chosen_preset_id = v_preset.get().split("|", 1)[0].strip()
+                    cfg = build_config_from_preset(
+                        chosen_preset_id,
+                        v_preset_compute.get(),
+                        self._collect_raw_params(),
+                        lora_name=sanitize_profile_id(name, "my_moss_lora") if v_sync_lora.get() else "",
+                    )
+                elif src_mode == "copy":
+                    if not all_existing:
+                        messagebox.showerror("暂无档案", f"当前档案库为空，请选择“保存当前参数”或“基于 {len(PRESETS)} 套黄金预设”。", parent=dlg)
+                        return
+                    src_id = v_copy_src.get().split("|", 1)[0].strip()
+                    src_rec = load_task_profile(src_id, self.profiles_dir)
+                    cfg = dict(src_rec["config"])
+                    chosen_preset_id = src_rec.get("preset_id", "")
+                else:
+                    cfg = self._collect_raw_params()
 
-            rec = save_task_profile(
-                name=name,
-                config=cfg,
-                profiles_dir=self.profiles_dir,
-                category=cat_key,
-                tags=v_tags.get(),
-                notes=v_notes.get(),
-                preset_id=chosen_preset_id or "",
-                pinned=False,
-            )
+                if v_sync_lora.get() and src_mode != "preset":
+                    safe_lora = sanitize_profile_id(name, fallback=cfg.get("lora_name", "my_moss_lora"))
+                    cfg["lora_name"] = safe_lora
+                    cfg["kaggle_dataset_slug"] = sanitize_kaggle_slug(f"{safe_lora}-data", prefix="moss-data")
+                    cfg["kaggle_kernel_slug"] = sanitize_kaggle_slug(f"{safe_lora}-train", prefix="moss-train")
+
+                rec = save_task_profile(
+                    name=name,
+                    config=cfg,
+                    profiles_dir=self.profiles_dir,
+                    category=cat_key,
+                    tags=v_tags.get(),
+                    notes=v_notes.get(),
+                    preset_id=chosen_preset_id or "",
+                    pinned=False,
+                )
+            except Exception as err:
+                messagebox.showerror("创建档案失败", f"保存任务档案时出错：\n{err}", parent=dlg)
+                return
+
             dlg.destroy()
             if v_load_now.get():
                 self.load_profile_by_id(rec["id"], skip_dirty_check=True)
@@ -4838,6 +4986,7 @@ class ModernLocalTrainerGUI:
         btn_bar.grid(row=9, column=0, columnspan=2, sticky="e", pady=(6, 0))
         FlatButton(btn_bar, text="取消", bg=self.input_bg, fg=self.text_sub, padx=14, pady=5, command=dlg.destroy).pack(side=tk.LEFT, padx=(0, 8))
         FlatButton(btn_bar, text="创建档案", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=16, pady=5, command=_submit).pack(side=tk.LEFT)
+        _toggle_src_rows()
 
     def open_edit_profile_meta_dialog(self):
         pid = self._get_selected_profile_id()
@@ -4878,22 +5027,26 @@ class ModernLocalTrainerGUI:
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=8)
 
         def _save():
-            new_name = v_name.get().strip()
-            if not new_name:
-                messagebox.showerror("名称不能为空", "请输入有效任务名称。", parent=dlg)
+            try:
+                new_name = v_name.get().strip()
+                if not new_name:
+                    messagebox.showerror("名称不能为空", "请输入有效任务名称。", parent=dlg)
+                    return
+                cat_key = next((k for k, lbl in cat_choices if lbl == v_cat.get()), "custom")
+                was_active = (pid == self.active_profile_id)
+                updated = rename_task_profile(
+                    pid,
+                    new_name,
+                    self.profiles_dir,
+                    update_lora_name=bool(v_sync.get()),
+                    update_cloud_slugs=bool(v_sync.get()),
+                    category=cat_key,
+                    tags=v_tags.get(),
+                    notes=v_notes.get(),
+                )
+            except Exception as err:
+                messagebox.showerror("保存修改失败", f"重命名或更新任务档案时出错：\n{err}", parent=dlg)
                 return
-            cat_key = next((k for k, lbl in cat_choices if lbl == v_cat.get()), "custom")
-            was_active = (pid == self.active_profile_id)
-            updated = rename_task_profile(
-                pid,
-                new_name,
-                self.profiles_dir,
-                update_lora_name=bool(v_sync.get()),
-                update_cloud_slugs=bool(v_sync.get()),
-                category=cat_key,
-                tags=v_tags.get(),
-                notes=v_notes.get(),
-            )
             dlg.destroy()
             if was_active:
                 self.active_profile_id = updated["id"]
@@ -4989,20 +5142,24 @@ class ModernLocalTrainerGUI:
         ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 6))
 
         def _create():
-            nm = v_new_name.get().strip()
-            if not nm:
-                messagebox.showerror("名称不能为空", "请填写派生续炼任务名称。", parent=dlg)
+            try:
+                nm = v_new_name.get().strip()
+                if not nm:
+                    messagebox.showerror("名称不能为空", "请填写派生续炼任务名称。", parent=dlg)
+                    return
+                rec = create_continue_task_profile(
+                    pid,
+                    new_name=nm,
+                    train_mode=v_mode.get(),
+                    resume_path=v_path.get(),
+                    steps=v_steps.get(),
+                    lr=v_lr.get(),
+                    notes=v_notes.get(),
+                    profiles_dir=self.profiles_dir,
+                )
+            except Exception as err:
+                messagebox.showerror("创建续炼任务失败", f"派生续炼任务档案时出错：\n{err}", parent=dlg)
                 return
-            rec = create_continue_task_profile(
-                pid,
-                new_name=nm,
-                train_mode=v_mode.get(),
-                resume_path=v_path.get(),
-                steps=v_steps.get(),
-                lr=v_lr.get(),
-                notes=v_notes.get(),
-                profiles_dir=self.profiles_dir,
-            )
             dlg.destroy()
             self.load_profile_by_id(rec["id"])
 
@@ -5136,6 +5293,191 @@ class ModernLocalTrainerGUI:
             open_in_explorer(str(self.profiles_dir))
         except Exception as err:
             messagebox.showerror("打开失败", str(err))
+
+    def _record_active_profile_kaggle_project(
+        self,
+        *,
+        kernel_id: str,
+        url: str = "",
+        lora_name: str = "",
+        mode: str = "batch",
+        accelerator: str = "",
+        status: str = "PUSHED",
+    ):
+        """推送成功后自动将 Kaggle 项目网址记录到当前激活的任务档案。"""
+        if not self.active_profile_id:
+            return
+        try:
+            updated = record_profile_kaggle_project(
+                self.active_profile_id,
+                kernel_id=kernel_id,
+                url=url,
+                lora_name=lora_name,
+                mode=mode,
+                accelerator=accelerator,
+                status=status,
+                profiles_dir=self.profiles_dir,
+            )
+            self._active_profile_record = updated
+            sel_pid = self._get_selected_profile_id() or updated["id"]
+            self.refresh_profile_list(select_id=sel_pid)
+            self._update_active_profile_bar()
+            self.monitor.log(f"[任务档案] 已登记 Kaggle 项目至档案「{updated['name']}」：{kernel_id}\n")
+        except Exception as err:
+            self.monitor.log(f"⚠️ [任务档案] 登记 Kaggle 项目记录失败：{err}\n")
+
+    def _remove_active_profile_kaggle_project_if_present(self, kernel_id: str):
+        """云端主动删任务成功后，若当前激活档案包含该记录则同步移除本地条目。"""
+        if not self.active_profile_id:
+            return
+        try:
+            updated, removed = remove_profile_kaggle_project(
+                self.active_profile_id,
+                kernel_id,
+                profiles_dir=self.profiles_dir,
+            )
+            if removed:
+                self._active_profile_record = updated
+                sel_pid = self._get_selected_profile_id() or updated["id"]
+                self.refresh_profile_list(select_id=sel_pid)
+                self._update_active_profile_bar()
+                self.monitor.log(f"[任务档案] 已同步清理本地关联记录：{kernel_id}\n")
+        except Exception:
+            pass
+
+    def _get_selected_profile_kaggle_project(self):
+        """返回当前 Tab 5 选中的 (profile_id, project_dict)，未选中则返回 ('', None)。"""
+        pid = self._get_selected_profile_id()
+        if not pid or not hasattr(self, "profile_kproj_tree"):
+            return pid, None
+        sel = self.profile_kproj_tree.selection()
+        if not sel:
+            return pid, None
+        proj = getattr(self, "_profile_kproj_rows", {}).get(str(sel[0]))
+        return pid, proj
+
+    def open_selected_profile_kaggle_project_url(self):
+        pid, proj = self._get_selected_profile_kaggle_project()
+        if not pid:
+            messagebox.showinfo("提示", "请先选中一份任务档案。")
+            return
+        if not proj:
+            messagebox.showinfo("提示", "请在【关联 Kaggle 训练项目页面】列表中选中一条记录。")
+            return
+        url = str(proj.get("url") or f"https://www.kaggle.com/code/{proj.get('kernel_id', '')}").strip()
+        if url:
+            webbrowser.open(url)
+
+    def copy_selected_profile_kaggle_project_url(self):
+        pid, proj = self._get_selected_profile_kaggle_project()
+        if not pid or not proj:
+            messagebox.showinfo("提示", "请先选中一条 Kaggle 项目记录。")
+            return
+        url = str(proj.get("url") or f"https://www.kaggle.com/code/{proj.get('kernel_id', '')}").strip()
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            self.root.update_idletasks()
+            messagebox.showinfo("已复制网址", f"已将 Kaggle 项目网址复制到剪贴板：\n{url}")
+        except Exception as err:
+            messagebox.showerror("复制失败", str(err))
+
+    def sync_selected_profile_kaggle_project_to_cloud(self):
+        pid, proj = self._get_selected_profile_kaggle_project()
+        if not pid or not proj:
+            messagebox.showinfo("提示", "请先选中一条 Kaggle 项目记录。")
+            return
+        kid = str(proj.get("kernel_id", "") or "").strip()
+        if "/" in kid:
+            owner, slug = kid.split("/", 1)
+            self.var_kaggle_username.set(owner.strip())
+            self.var_kaggle_kernel_slug.set(slug.strip())
+            self.refresh_cloud_sync_summary()
+            self.select_tab("cloud")
+            self.monitor.log(f"[任务档案] 已将关联 Kaggle 项目 {kid} 同步到【☁️ 云端遥控】页。\n")
+
+    def remove_selected_profile_kaggle_project_local(self):
+        """仅移除本地档案中的 Kaggle 项目记录（不调用远端 API，适合已在 Kaggle 网页手工删完项目后清理本地）。"""
+        pid, proj = self._get_selected_profile_kaggle_project()
+        if not pid or not proj:
+            messagebox.showinfo("提示", "请先选中一条要移除的 Kaggle 项目记录。")
+            return
+        kid = proj["kernel_id"]
+        if not messagebox.askyesno(
+            "确认仅删除本地记录",
+            f"确定从当前档案的本地记录中移除 Kaggle 项目 `{kid}` 吗？\n\n"
+            "• 此操作不会联网删除 Kaggle 云端页面（适合你已在 Kaggle 网页端自行删除后清理本地列表）。",
+        ):
+            return
+        try:
+            updated, removed = remove_profile_kaggle_project(pid, kid, profiles_dir=self.profiles_dir)
+            if removed:
+                if pid == self.active_profile_id:
+                    self._active_profile_record = updated
+                self.refresh_profile_list(select_id=pid)
+                self._update_active_profile_bar()
+                self.monitor.log(f"[任务档案] 已从档案「{updated['name']}」仅移除本地记录：{kid}\n")
+        except Exception as err:
+            messagebox.showerror("移除失败", str(err))
+
+    def delete_selected_profile_kaggle_project_remote(self):
+        """从 Kaggle 云端彻底删除选中项目，并同步清理本地档案记录（若云端已是 404 不存在，引导一键清理本地）。"""
+        pid, proj = self._get_selected_profile_kaggle_project()
+        if not pid or not proj:
+            messagebox.showinfo("提示", "请先选中一条要删除的 Kaggle 项目记录。")
+            return
+        kid = proj["kernel_id"]
+        if not read_kaggle_credentials().get("has_key"):
+            messagebox.showwarning("缺少 Kaggle 凭据", "请先在【☁️ 云端遥控】第 1 步导入 kaggle.json 或保存凭据，再执行云端删除。\n若已在网页手工删除，可点击右侧【🧹 仅删本地记录】。")
+            return
+        if not messagebox.askyesno(
+            "⚠️ 高危确认：一键删除云端 + 本地记录",
+            f"确定同时永久删除 Kaggle 云端项目 `{kid}` 与本档案关联记录吗？\n\n"
+            f"网址：{proj.get('url', '')}\n"
+            "• 若仅想清理本地历史，请取消并改点【🧹 仅删本地记录】。",
+            icon="warning",
+            default="no",
+        ):
+            return
+
+        def _worker():
+            log_cb = lambda s: self._enqueue_ui(lambda txt=s: self.monitor.log(txt))
+            ok, msg = delete_kaggle_kernel(kid, cli_info=self._kaggle_cli_info, on_log=log_cb)
+
+            def _after():
+                if ok:
+                    try:
+                        updated, _ = remove_profile_kaggle_project(pid, kid, profiles_dir=self.profiles_dir)
+                        if pid == self.active_profile_id:
+                            self._active_profile_record = updated
+                        self.refresh_profile_list(select_id=pid)
+                        self._update_active_profile_bar()
+                    except Exception:
+                        pass
+                    self.var_cloud_job_status.set(f"🗑️ {msg}")
+                    messagebox.showinfo("云端与本地均已删除", f"{msg}\n\n已同步清理本地档案中的该条关联记录。")
+                else:
+                    lower_m = (msg or "").lower()
+                    if "未找到" in msg or "404" in lower_m or "not found" in lower_m:
+                        if messagebox.askyesno(
+                            "云端项目已不存在",
+                            f"Kaggle 云端未找到项目 `{kid}`（可能你之前已在网页端删除）。\n\n是否立即将该记录从本地档案中清理？",
+                        ):
+                            try:
+                                updated, _ = remove_profile_kaggle_project(pid, kid, profiles_dir=self.profiles_dir)
+                                if pid == self.active_profile_id:
+                                    self._active_profile_record = updated
+                                self.refresh_profile_list(select_id=pid)
+                                self._update_active_profile_bar()
+                            except Exception as err:
+                                messagebox.showerror("清理本地失败", str(err))
+                    else:
+                        self.var_cloud_job_status.set("🔴 删除云端任务失败，请查看右侧日志")
+                        messagebox.showerror("删除云端项目失败", msg)
+
+            self._enqueue_ui(_after)
+
+        self._run_cloud_worker(f"🗑️ 正在删除 Kaggle 云端项目 {kid}...", _worker)
 
 
 class _NullStdStream(io.TextIOBase):

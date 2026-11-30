@@ -204,7 +204,71 @@ def build_profiles_tab(parent, app) -> ScrollableFrame:
             command=cmd,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
-    # ==================== 3. 选中档案双轨参数透视详情卡 ====================
+    # ==================== 3. 该档案关联的 Kaggle 训练项目页面管理卡 ====================
+    kproj_card = tk.Frame(body, bg=c["bg_dark"], highlightbackground=c["accent_blue"], highlightthickness=1, padx=10, pady=8)
+    kproj_card.pack(fill=tk.X, pady=(0, 8))
+
+    kproj_hdr = tk.Frame(kproj_card, bg=c["bg_dark"])
+    kproj_hdr.pack(fill=tk.X, pady=(0, 5))
+    tk.Label(
+        kproj_hdr,
+        textvariable=app.var_profile_kproj_title,
+        bg=c["bg_dark"],
+        fg=c["accent_green"],
+        font=(c["font_family"], 9, "bold"),
+        anchor="w",
+    ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+    tk.Label(
+        kproj_hdr,
+        text="双击行打开网页 · 网页已删可点【仅删本地记录】",
+        bg=c["bg_dark"],
+        fg=c["text_sub"],
+        font=(c["font_family"], 8),
+    ).pack(side=tk.RIGHT)
+
+    kproj_wrap = tk.Frame(kproj_card, bg=c["input_bg"])
+    kproj_wrap.pack(fill=tk.X, pady=(0, 6))
+
+    kproj_cols = ("kernel_id", "lora_name", "mode", "pushed_at", "url")
+    app.profile_kproj_tree = ttk.Treeview(kproj_wrap, columns=kproj_cols, show="headings", height=4, style="Dark.Treeview")
+    for col_id, heading, width, anchor in (
+        ("kernel_id", "Kaggle 项目 ID", 165, "w"),
+        ("lora_name", "LoRA 名称", 110, "w"),
+        ("mode", "推送模式", 92, "center"),
+        ("pushed_at", "推送时间", 115, "center"),
+        ("url", "项目页面网址", 220, "w"),
+    ):
+        app.profile_kproj_tree.heading(col_id, text=heading)
+        app.profile_kproj_tree.column(col_id, width=width, anchor=anchor)
+
+    app.profile_kproj_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    app.profile_kproj_tree.bind("<Double-1>", lambda _e: app.open_selected_profile_kaggle_project_url())
+
+    kproj_sb = ttk.Scrollbar(kproj_wrap, orient="vertical", command=app.profile_kproj_tree.yview)
+    app.profile_kproj_tree.configure(yscrollcommand=kproj_sb.set)
+    kproj_sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+    kproj_ops = tk.Frame(kproj_card, bg=c["bg_dark"])
+    kproj_ops.pack(fill=tk.X)
+    for text, bg, fg, cmd in (
+        ("🌐 打开项目网页", c["accent_blue"], "#11111b", app.open_selected_profile_kaggle_project_url),
+        ("📋 复制网址", c["input_bg"], c["text_main"], app.copy_selected_profile_kaggle_project_url),
+        ("🔄 载入到云端页", c["input_bg"], c["accent_green"], app.sync_selected_profile_kaggle_project_to_cloud),
+        ("💥 删除云端 + 本地", "#4a222b", c["accent_red"], app.delete_selected_profile_kaggle_project_remote),
+        ("🧹 仅删本地记录", c["input_bg"], c["accent_yellow"], app.remove_selected_profile_kaggle_project_local),
+    ):
+        FlatButton(
+            kproj_ops,
+            text=text,
+            bg=bg,
+            fg=fg,
+            font=(c["font_family"], 8, "bold"),
+            padx=7,
+            pady=4,
+            command=cmd,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+
+    # ==================== 4. 选中档案双轨参数透视详情卡 ====================
     detail_card = tk.Frame(body, bg=c["bg_dark"], highlightbackground=c["input_bg"], highlightthickness=1, padx=10, pady=8)
     detail_card.pack(fill=tk.X, pady=(0, 4))
 

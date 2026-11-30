@@ -5,6 +5,7 @@ import glob
 import importlib.metadata
 import importlib.util
 import json
+import pprint
 import shutil
 import argparse
 import subprocess
@@ -49,7 +50,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.0"
+    return "1.10.1"
 
 
 APP_VERSION = _load_app_version()
@@ -2393,8 +2394,8 @@ def main():
             "CAPTION = {\n"
             '    "template": "mix",\n'
             f'    "p_nl": {p_nl_val},\n'
-            f'    "nl": {json.dumps(nl_tpl_dict, ensure_ascii=False)},\n'
-            f'    "tags": {json.dumps(tags_tpl_dict, ensure_ascii=False)},\n'
+            f'    "nl": {repr(nl_tpl_dict)},\n'
+            f'    "tags": {repr(tags_tpl_dict)},\n'
             "}"
         )
     else:
@@ -2419,7 +2420,7 @@ def main():
     else:
         te_kwargs_str = f'TEXT_ENCODER_KWARGS = {{"path": "{sanitize_path(target_text)}", "device": "{args.text_device}"}}'
 
-    datasets_repr = json.dumps(dataset_entries, indent=4, ensure_ascii=False)
+    datasets_repr = pprint.pformat(dataset_entries, indent=4, width=120, sort_dicts=False)
     data_cfg_code = f"""
 data_root = "{sanitized_data_root}"
 WEIGHTS = "{sanitized_weights_dir}"
@@ -2476,7 +2477,7 @@ VAE_ENCODE = {{"compile": "off"}}
             resolved_sample_prompt = f"A high quality digital artwork of {trig_part}1girl, solo, expressive lighting, detailed background"
         sample_block_str = (
             f"SAMPLE_EVERY = {effective_sample_every}\n"
-            f"SAMPLE_PROMPTS = {json.dumps([resolved_sample_prompt], ensure_ascii=False)}\n"
+            f"SAMPLE_PROMPTS = {repr([resolved_sample_prompt])}\n"
             'SAMPLE_NEGATIVE = ""\n'
             "SAMPLE_STEPS = 30\n"
             "SAMPLE_CFG = 3.5\n"

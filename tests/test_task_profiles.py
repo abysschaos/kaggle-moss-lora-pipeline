@@ -7,7 +7,10 @@
 所有测试均在本地临时目录运行，零外部网络请求、零真实配置文件污染。
 """
 
+import ast
+import builtins
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -18,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.kaggle_bridge import delete_hf_token, get_hf_token_path, read_hf_token, save_hf_token
 from core.presets import ADVANCED_DEFAULTS
 from core.task_profiles import (
     FORBIDDEN_SECRET_KEYS,
@@ -33,6 +37,8 @@ from core.task_profiles import (
     import_task_profile_from_file,
     list_task_profiles,
     load_task_profile,
+    record_profile_kaggle_project,
+    remove_profile_kaggle_project,
     rename_task_profile,
     sanitize_profile_config,
     sanitize_profile_id,
@@ -403,7 +409,336 @@ class TaskProfilesTests(unittest.TestCase):
                         self.assertTrue(warn_mock.called)
                     app.is_training = False
 
+                    # 6. 新建 / 另存任务档案弹窗（current / preset / copy 三分支含 LoRA 名对齐同步创建验证）
+                    def _find_top_dialog():
+                        tops = [w for w in root.winfo_children() if w.winfo_class() == "Toplevel"]
+                        self.assertTrue(tops, "新建任务档案弹窗未打开")
+                        return tops[-1]
+
+                    def _walk_widgets(widget):
+                        yield widget
+                        for child in widget.winfo_children():
+                            yield from _walk_widgets(child)
+
+                    with mock.patch("ui.app.messagebox.showerror") as err_mock:
+                        for mode_idx, target_mode in enumerate(("current", "preset", "copy")):
+                            app.open_create_profile_dialog(default_source=target_mode)
+                            dlg = _find_top_dialog()
+                            all_w = list(_walk_widgets(dlg))
+                            seg_labels = [
+                                str(w.cget("text"))
+                                for w in all_w
+                                if w.winfo_class() == "Label" and str(w.cget("text")) in (
+                                    "保存当前参数",
+                                    "基于 9 套黄金预设",
+                                    "复制已有档案",
+                                )
+                            ]
+                            self.assertEqual(
+                                len(seg_labels),
+                                3,
+                                f"初始化来源分段按钮缺失或仍包含过时文案：{seg_labels}",
+                            )
+                            entries = [w for w in all_w if w.winfo_class() == "Entry"]
+                            self.assertTrue(entries)
+                            entries[0].delete(0, "end")
+                            entries[0].insert(0, f"sample_task_{target_mode}_{mode_idx}")
+                            submit_btns = [
+                                w for w in all_w
+                                if w.winfo_class() == "Button" and str(w.cget("text")) == "创建档案"
+                            ]
+                            self.assertEqual(len(submit_btns), 1)
+                            submit_btns[0].invoke()
+                            root.update_idletasks()
+                            self.assertFalse(
+                                err_mock.called,
+                                f"模式 {target_mode} 点击创建档案时意外弹出错误：{err_mock.call_args}",
+                            )
+                            created_rec = load_task_profile(f"sample_task_{target_mode}_{mode_idx}", tmp_pdir)
+                            self.assertEqual(
+                                created_rec["config"]["lora_name"],
+                                f"sample_task_{target_mode}_{mode_idx}",
+                            )
+
                     root.update_idletasks()
+            finally:
+                if app is not None:
+                    app._closing = True
+                    for job_attr in ("_ui_queue_job", "_dirty_check_job", "_cloud_poll_job"):
+                        job = getattr(app, job_attr, None)
+                        if job is not None:
+                            try:
+                                root.after_cancel(job)
+                            except Exception:
+                                pass
+                    try:
+                        app.monitor.stop_metrics_polling()
+                    except Exception:
+                        pass
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+
+    def test_no_undefined_names_in_ui_and_core_modules(self):
+        """静态 AST 守卫：确保 ui/ 与 core/ 全模块不存在未导入/未定义符号（防止类似 NameError）。"""
+        import ui.app as ui_app
+
+        self.assertTrue(callable(getattr(ui_app, "sanitize_profile_id", None)))
+
+        builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__", "__spec__"}
+        targets = sorted((PROJECT_ROOT / "ui").glob("*.py")) + sorted((PROJECT_ROOT / "core").glob("*.py"))
+        targets.append(PROJECT_ROOT / "gui_local.py")
+
+        undefined_hits = []
+        for path in targets:
+            src = path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(path))
+
+            def collect_scope_defs(node, inherited):
+                defs = set(inherited)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        defs.add(a.arg)
+                    if node.args.vararg:
+                        defs.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        defs.add(node.args.kwarg.arg)
+
+                def gather(cur):
+                    for ch in ast.iter_child_nodes(cur):
+                        if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            defs.add(ch.name)
+                            continue
+                        if isinstance(ch, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                            continue
+                        if isinstance(ch, ast.Import):
+                            for a in ch.names:
+                                defs.add(a.asname or a.name.split(".")[0])
+                        elif isinstance(ch, ast.ImportFrom):
+                            for a in ch.names:
+                                defs.add(a.asname or a.name)
+                        elif isinstance(ch, ast.Name) and isinstance(ch.ctx, (ast.Store, ast.Del)):
+                            defs.add(ch.id)
+                        elif isinstance(ch, ast.ExceptHandler) and ch.name:
+                            defs.add(ch.name)
+                        gather(ch)
+
+                gather(node)
+                return defs
+
+            def scan(cur, scope_defs):
+                for ch in ast.iter_child_nodes(cur):
+                    if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for d in ch.decorator_list:
+                            scan(d, scope_defs)
+                        for d in ch.args.defaults + [x for x in ch.args.kw_defaults if x is not None]:
+                            scan(d, scope_defs)
+                        sub_defs = collect_scope_defs(ch, scope_defs)
+                        scan(ch, sub_defs)
+                        continue
+                    if isinstance(ch, ast.ClassDef):
+                        for b in ch.bases:
+                            scan(b, scope_defs)
+                        sub_defs = collect_scope_defs(ch, scope_defs)
+                        scan(ch, sub_defs)
+                        continue
+                    if isinstance(ch, ast.Lambda):
+                        lam_defs = set(scope_defs)
+                        for a in ch.args.posonlyargs + ch.args.args + ch.args.kwonlyargs:
+                            lam_defs.add(a.arg)
+                        if ch.args.vararg:
+                            lam_defs.add(ch.args.vararg.arg)
+                        if ch.args.kwarg:
+                            lam_defs.add(ch.args.kwarg.arg)
+                        scan(ch.body, lam_defs)
+                        continue
+                    if isinstance(ch, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                        comp_defs = set(scope_defs)
+                        for gen in ch.generators:
+                            scan(gen.iter, comp_defs)
+                            for t in ast.walk(gen.target):
+                                if isinstance(t, ast.Name):
+                                    comp_defs.add(t.id)
+                            for if_c in gen.ifs:
+                                scan(if_c, comp_defs)
+                        for field_name in ("elt", "key", "value"):
+                            if hasattr(ch, field_name):
+                                scan(getattr(ch, field_name), comp_defs)
+                        continue
+                    if isinstance(ch, ast.Name) and isinstance(ch.ctx, ast.Load):
+                        if ch.id not in scope_defs:
+                            undefined_hits.append(f"{path.relative_to(PROJECT_ROOT)}:{ch.lineno}:{ch.id}")
+                    scan(ch, scope_defs)
+
+            top_defs = collect_scope_defs(tree, builtin_names)
+            scan(tree, top_defs)
+
+        self.assertEqual(undefined_hits, [], f"发现未定义符号：{undefined_hits}")
+
+    def test_hf_token_standard_storage_and_kaggle_projects_crud(self):
+        """验证 HF Token 本机标准路径读写删隔离，以及档案级 Kaggle 项目网址登记、保留、便携导出脱敏与移除。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pdir = tmp_dir / "task_profiles"
+            tok_file = tmp_dir / "hf_home" / "token"
+
+            with mock.patch.dict(os.environ, {"HF_TOKEN_PATH": str(tok_file)}, clear=False):
+                self.assertEqual(get_hf_token_path(), tok_file)
+                self.assertFalse(read_hf_token(tok_file)["has_token"])
+
+                ok, msg = save_hf_token("hf_TestTokenSecret123456")
+                self.assertTrue(ok, msg)
+                self.assertTrue(tok_file.is_file())
+                snap = read_hf_token()
+                self.assertTrue(snap["has_token"])
+                self.assertEqual(snap["token"], "hf_TestTokenSecret123456")
+                self.assertIn("hf_T", snap["token_masked"])
+
+                ok_del, _ = delete_hf_token()
+                self.assertTrue(ok_del)
+                self.assertFalse(tok_file.exists())
+
+            rec = save_task_profile(
+                name="demo_style",
+                config={"lora_name": "demo_v1", "hf_token": "hf_MUST_NEVER_LEAK"},
+                profiles_dir=pdir,
+                category="lokr",
+            )
+            self.assertEqual(rec["kaggle_projects"], [])
+            self.assertNotIn("hf_token", rec["config"])
+
+            rec = record_profile_kaggle_project(
+                rec["id"],
+                kernel_id="alice/demo-v1-train",
+                lora_name="demo_v1",
+                mode="batch",
+                accelerator="NvidiaTeslaT4",
+                profiles_dir=pdir,
+            )
+            self.assertEqual(len(rec["kaggle_projects"]), 1)
+            self.assertEqual(rec["kaggle_projects"][0]["url"], "https://www.kaggle.com/code/alice/demo-v1-train")
+
+            rec = record_profile_kaggle_project(
+                rec["id"],
+                kernel_id="alice/demo-v1-train-nb",
+                url="https://www.kaggle.com/code/alice/demo-v1-train-nb",
+                lora_name="demo_v1",
+                mode="interactive",
+                profiles_dir=pdir,
+            )
+            self.assertEqual(len(rec["kaggle_projects"]), 2)
+            sm = format_profile_summary(rec)
+            self.assertEqual(sm["kaggle_projects_count"], 2)
+            self.assertIn("https://www.kaggle.com/code/alice/demo-v1-train-nb", sm["detail_text"])
+
+            # 普通保存配置更新与重命名应完整保留关联项目历史
+            rec2 = save_task_profile(
+                name=rec["name"],
+                profile_id=rec["id"],
+                config={"lora_name": "demo_v1_upd", "lr": "2e-4"},
+                profiles_dir=pdir,
+            )
+            self.assertEqual(len(rec2["kaggle_projects"]), 2)
+            renamed = rename_task_profile(rec["id"], "demo_style_renamed", pdir)
+            self.assertEqual(len(renamed["kaggle_projects"]), 2)
+
+            # 便携导出自动剥离关联 Kaggle 项目（保护个人用户名）
+            portable_fp = tmp_dir / "portable.json"
+            export_task_profile_to_file(renamed, portable_fp, portable=True)
+            portable_data = json.loads(portable_fp.read_text(encoding="utf-8"))
+            self.assertEqual(portable_data["kaggle_projects"], [])
+
+            # 移除单条关联项目记录
+            after_rem, removed = remove_profile_kaggle_project(renamed["id"], "alice/demo-v1-train", profiles_dir=pdir)
+            self.assertTrue(removed)
+            self.assertEqual(len(after_rem["kaggle_projects"]), 1)
+            self.assertEqual(after_rem["kaggle_projects"][0]["kernel_id"], "alice/demo-v1-train-nb")
+
+    def test_gui_hf_token_persistence_and_profile_kaggle_projects_panel(self):
+        """真实 Tkinter GUI 测试：HF Token 自动读取/保存清除 + Tab 5 关联 Kaggle 项目自动登记、同步与双模式删除。"""
+        import tkinter as tk
+        from ui.app import ModernLocalTrainerGUI
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"当前无图形显示环境：{err}")
+
+        root.withdraw()
+        app = None
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            tmp_pdir = tmp_dir / "task_profiles"
+            tok_file = tmp_dir / "hf_cache" / "token"
+            tok_file.parent.mkdir(parents=True, exist_ok=True)
+            tok_file.write_text("hf_PreloadedToken9999\n", encoding="utf-8")
+
+            try:
+                with mock.patch.dict(os.environ, {"HF_TOKEN_PATH": str(tok_file)}, clear=False), \
+                     mock.patch("ui.app.save_local_config"), \
+                     mock.patch("ui.app.messagebox.showinfo"):
+                    app = ModernLocalTrainerGUI(root)
+                    app.profiles_dir = tmp_pdir
+                    app.active_profile_id = ""
+                    app._active_profile_record = None
+                    app._active_profile_snapshot = None
+
+                    # 1. 启动自动读取本机 HF Token
+                    self.assertEqual(app.var_hf_token.get(), "hf_PreloadedToken9999")
+                    self.assertIn("hf_P", app.var_hf_token_status.get())
+
+                    # 修改并点保存 HF Token -> 写回标准路径
+                    app.var_hf_token.set("hf_UpdatedToken8888")
+                    app.save_hf_token_ui()
+                    self.assertEqual(tok_file.read_text(encoding="utf-8").strip(), "hf_UpdatedToken8888")
+
+                    # 点清除 HF Token -> 删除标准路径文件并清空变量
+                    with mock.patch("ui.app.messagebox.askyesno", return_value=True):
+                        app.clear_hf_token_ui()
+                    self.assertEqual(app.var_hf_token.get(), "")
+                    self.assertFalse(tok_file.exists())
+
+                    # 2. 创建并激活档案 -> 自动登记 Kaggle 项目 -> 验证 Tab 5 Treeview 展示、载入云端页与仅删本地记录
+                    prof = save_task_profile(
+                        name="gui_kproj_demo",
+                        config={"lora_name": "gui_demo_lora"},
+                        profiles_dir=tmp_pdir,
+                    )
+                    self.assertTrue(app.load_profile_by_id(prof["id"], skip_dirty_check=True))
+
+                    app._record_active_profile_kaggle_project(
+                        kernel_id="tester/gui-demo-train",
+                        url="https://www.kaggle.com/code/tester/gui-demo-train",
+                        lora_name="gui_demo_lora",
+                        mode="batch",
+                        accelerator="NvidiaTeslaT4",
+                    )
+                    app._record_active_profile_kaggle_project(
+                        kernel_id="tester/gui-demo-train-nb",
+                        url="https://www.kaggle.com/code/tester/gui-demo-train-nb",
+                        lora_name="gui_demo_lora",
+                        mode="interactive",
+                        accelerator="NvidiaTeslaT4",
+                    )
+
+                    self.assertEqual(len(app.profile_kproj_tree.get_children()), 2)
+                    self.assertIn("共 2 个", app.var_profile_kproj_title.get())
+
+                    # 测试一键载入云端页（将选中的 Kaggle 项目用户名与 Slug 同步到 Tab 4）
+                    app.sync_selected_profile_kaggle_project_to_cloud()
+                    self.assertEqual(app.var_kaggle_username.get(), "tester")
+                    self.assertEqual(app.var_kaggle_kernel_slug.get(), "gui-demo-train-nb")
+                    self.assertEqual(app.notebook.index(app.notebook.select()), app.tab_index_map["cloud"])
+
+                    # 切回档案页并测试【仅删本地记录】
+                    app.select_tab("profiles")
+                    with mock.patch("ui.app.messagebox.askyesno", return_value=True):
+                        app.remove_selected_profile_kaggle_project_local()
+                    self.assertEqual(len(app.profile_kproj_tree.get_children()), 1)
+                    reloaded = load_task_profile(prof["id"], tmp_pdir)
+                    self.assertEqual(len(reloaded["kaggle_projects"]), 1)
+                    self.assertEqual(reloaded["kaggle_projects"][0]["kernel_id"], "tester/gui-demo-train")
             finally:
                 if app is not None:
                     app._closing = True

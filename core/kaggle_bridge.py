@@ -1909,6 +1909,87 @@ def save_r2_credentials(
         return False, f"保存 R2 凭据失败: {err}"
 
 
+def get_hf_token_path() -> Path:
+    """返回 Hugging Face 官方标准 Token 存储路径（优先 HF_TOKEN_PATH 覆盖，其次 $HF_HOME/token，默认 ~/.cache/huggingface/token）。"""
+    override = os.environ.get("HF_TOKEN_PATH", "").strip()
+    if override:
+        return Path(override)
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home) / "token"
+    return Path.home() / ".cache" / "huggingface" / "token"
+
+
+def read_hf_token(hf_token_path: Path = None) -> dict:
+    """安全读取本机 Hugging Face Token（绝不写入项目配置文件或任务档案），兼容官方 ~/.cache/huggingface/token 与环境变量。"""
+    path = Path(hf_token_path) if hf_token_path else get_hf_token_path()
+    result = {
+        "exists": False,
+        "token": "",
+        "has_token": False,
+        "token_masked": "",
+        "source": "",
+        "path": str(path),
+    }
+    if path.is_file():
+        try:
+            raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+            tok = raw.splitlines()[0].strip() if raw else ""
+            result["exists"] = True
+            if tok:
+                result["token"] = tok
+                result["has_token"] = True
+                result["token_masked"] = mask_api_key(tok)
+                result["source"] = str(path)
+                return result
+        except Exception:
+            result["exists"] = True
+
+    if hf_token_path is None:
+        for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            env_tok = str(os.environ.get(env_key, "") or "").strip()
+            if env_tok:
+                result["token"] = env_tok
+                result["has_token"] = True
+                result["token_masked"] = mask_api_key(env_tok)
+                result["source"] = f"环境变量 {env_key}"
+                return result
+    return result
+
+
+def save_hf_token(token: str, hf_token_path: Path = None) -> tuple:
+    """将 Hugging Face Access Token 保存至官方标准本机路径（~/.cache/huggingface/token），严禁写入项目配置文件。"""
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return False, "请先输入有效的 Hugging Face Access Token。"
+    if any(ch in clean_tok for ch in ("\r", "\n")):
+        return False, "HF Token 不能包含换行符。"
+
+    path = Path(hf_token_path) if hf_token_path else get_hf_token_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(clean_tok + "\n", encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return True, f"HF Token ({mask_api_key(clean_tok)}) 已安全保存至 {path}，下次启动将自动读取免重复创建。"
+    except Exception as err:
+        return False, f"保存 HF Token 失败: {err}"
+
+
+def delete_hf_token(hf_token_path: Path = None) -> tuple:
+    """删除本机已缓存的 Hugging Face Token 文件。"""
+    path = Path(hf_token_path) if hf_token_path else get_hf_token_path()
+    if not path.is_file():
+        return True, f"未发现已保存的 HF Token 文件（{path}）。"
+    try:
+        path.unlink()
+        return True, f"已清除本机保存的 HF Token（{path}）。"
+    except Exception as err:
+        return False, f"清除 HF Token 失败: {err}"
+
+
 def _aws_v4_sign(key_bytes: bytes, msg: str) -> bytes:
     return hmac.new(key_bytes, msg.encode("utf-8"), hashlib.sha256).digest()
 

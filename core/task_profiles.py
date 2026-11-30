@@ -311,6 +311,39 @@ def _normalize_tags(raw_tags) -> list:
     return out
 
 
+def _normalize_kaggle_projects(raw_projects, *, portable: bool = False) -> list:
+    """规范化任务档案关联的 Kaggle 训练项目列表；便携导出（portable=True）时自动清空以保护个人账号隐私。"""
+    if portable or not isinstance(raw_projects, list):
+        return []
+    dedup = {}
+    for item in raw_projects:
+        if not isinstance(item, dict):
+            continue
+        kid = str(item.get("kernel_id", "") or "").strip().strip("/")
+        if not kid or "/" not in kid:
+            continue
+        url = str(item.get("url", "") or "").strip() or f"https://www.kaggle.com/code/{kid}"
+        mode = str(item.get("mode", "batch") or "batch").strip().lower()
+        if mode not in ("batch", "interactive"):
+            mode = "batch"
+        entry = {
+            "kernel_id": kid,
+            "url": url,
+            "lora_name": str(item.get("lora_name", "") or "").strip(),
+            "mode": mode,
+            "accelerator": str(item.get("accelerator", "") or "").strip(),
+            "pushed_at": str(item.get("pushed_at", "") or "").strip(),
+            "last_status": str(item.get("last_status", "PUSHED") or "PUSHED").strip(),
+        }
+        key = kid.lower()
+        prev = dedup.get(key)
+        if prev is None or entry["pushed_at"] >= prev["pushed_at"]:
+            dedup[key] = entry
+    out = list(dedup.values())
+    out.sort(key=lambda r: (r.get("pushed_at", ""), r.get("kernel_id", "").lower()), reverse=True)
+    return out
+
+
 def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable: bool = False) -> dict:
     """将原生任务档案或扁平 local_config.json 规整为标准 schema_version=1 档案字典。"""
     if not isinstance(data, dict):
@@ -328,6 +361,7 @@ def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable:
         created_at = str(data.get("created_at") or _utc_now_iso())
         updated_at = str(data.get("updated_at") or created_at)
         last_loaded_at = str(data.get("last_loaded_at") or "")
+        kaggle_projects = _normalize_kaggle_projects(data.get("kaggle_projects", []), portable=portable)
     else:
         raw_cfg = data
         raw_name = str(data.get("lora_name") or fallback_id or "imported_task").strip()
@@ -340,6 +374,7 @@ def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable:
         created_at = _utc_now_iso()
         updated_at = created_at
         last_loaded_at = ""
+        kaggle_projects = []
 
     if category not in VALID_PROFILE_CATEGORIES:
         category = "custom"
@@ -358,6 +393,7 @@ def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable:
         "created_at": created_at,
         "updated_at": updated_at,
         "last_loaded_at": last_loaded_at,
+        "kaggle_projects": kaggle_projects,
         "config": clean_cfg,
     }
 
@@ -460,6 +496,7 @@ def save_task_profile(
     notes: str = "",
     preset_id: str = "",
     pinned: bool = False,
+    kaggle_projects=None,
     overwrite: bool = True,
 ) -> dict:
     """创建或更新独立任务档案并原子写盘。"""
@@ -486,6 +523,7 @@ def save_task_profile(
     if cat not in VALID_PROFILE_CATEGORIES:
         cat = "custom"
 
+    raw_kprojs = kaggle_projects if kaggle_projects is not None else (existing or {}).get("kaggle_projects", [])
     record = {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "id": target_id,
@@ -498,6 +536,7 @@ def save_task_profile(
         "created_at": (existing or {}).get("created_at") or now,
         "updated_at": now,
         "last_loaded_at": (existing or {}).get("last_loaded_at") or "",
+        "kaggle_projects": _normalize_kaggle_projects(raw_kprojs),
         "config": sanitize_profile_config(config),
     }
     _atomic_write_json(fp, record)
@@ -560,6 +599,7 @@ def rename_task_profile(
         "created_at": old_rec.get("created_at") or _utc_now_iso(),
         "updated_at": _utc_now_iso(),
         "last_loaded_at": old_rec.get("last_loaded_at", ""),
+        "kaggle_projects": _normalize_kaggle_projects(old_rec.get("kaggle_projects", [])),
         "config": sanitize_profile_config(cfg),
     }
 
@@ -675,6 +715,67 @@ def toggle_pin_task_profile(profile_id: str, profiles_dir: Optional[Path] = None
     return rec
 
 
+def record_profile_kaggle_project(
+    profile_id: str,
+    *,
+    kernel_id: str,
+    url: str = "",
+    lora_name: str = "",
+    mode: str = "batch",
+    accelerator: str = "",
+    status: str = "PUSHED",
+    profiles_dir: Optional[Path] = None,
+) -> dict:
+    """将本次推送成功的 Kaggle 训练项目网址及元信息持久化记录到指定任务档案（同 ID 自动刷新置顶）。"""
+    clean_kid = str(kernel_id or "").strip().strip("/")
+    if not clean_kid or "/" not in clean_kid:
+        raise ValueError(f"非法的 Kaggle 项目 ID：{kernel_id!r}")
+    base = _resolve_dir(profiles_dir)
+    rec = load_task_profile(profile_id, base)
+    clean_url = str(url or "").strip() or f"https://www.kaggle.com/code/{clean_kid}"
+    clean_mode = str(mode or "batch").strip().lower()
+    if clean_mode not in ("batch", "interactive"):
+        clean_mode = "batch"
+    now = _utc_now_iso()
+    new_entry = {
+        "kernel_id": clean_kid,
+        "url": clean_url,
+        "lora_name": str(lora_name or rec.get("config", {}).get("lora_name", "") or "").strip(),
+        "mode": clean_mode,
+        "accelerator": str(accelerator or "").strip(),
+        "pushed_at": now,
+        "last_status": str(status or "PUSHED").strip(),
+    }
+    existing_list = _normalize_kaggle_projects(rec.get("kaggle_projects", []))
+    filtered = [p for p in existing_list if p.get("kernel_id", "").lower() != clean_kid.lower()]
+    rec["kaggle_projects"] = _normalize_kaggle_projects([new_entry] + filtered)
+    rec["updated_at"] = now
+    fp = _resolve_profile_path(base, rec["id"])
+    _atomic_write_json(fp, rec)
+    return rec
+
+
+def remove_profile_kaggle_project(
+    profile_id: str,
+    kernel_id: str,
+    *,
+    profiles_dir: Optional[Path] = None,
+) -> tuple:
+    """从指定任务档案的关联 Kaggle 项目历史中移除指定条目，返回 (updated_record, removed_flag)。"""
+    clean_kid = str(kernel_id or "").strip().strip("/")
+    base = _resolve_dir(profiles_dir)
+    rec = load_task_profile(profile_id, base)
+    existing_list = _normalize_kaggle_projects(rec.get("kaggle_projects", []))
+    kept = [p for p in existing_list if p.get("kernel_id", "").lower() != clean_kid.lower()]
+    removed = len(kept) != len(existing_list)
+    if removed:
+        rec["kaggle_projects"] = kept
+        rec["updated_at"] = _utc_now_iso()
+        fp = _resolve_profile_path(base, rec["id"])
+        _atomic_write_json(fp, rec)
+    return rec, removed
+
+
 def export_task_profile_to_file(profile: dict, dest_path: Path, *, portable: bool = False) -> Path:
     """导出任务档案为 JSON 文件（portable=True 时自动剥离本机路径与云端个人账号）。"""
     out_path = Path(dest_path)
@@ -706,6 +807,7 @@ def import_task_profile_from_file(
         tags=rec["tags"],
         notes=rec["notes"],
         preset_id=rec["preset_id"],
+        kaggle_projects=rec.get("kaggle_projects", []),
         pinned=False,
     )
 
@@ -845,6 +947,20 @@ def format_profile_summary(profile: dict) -> dict:
         f"  {cloud_extra}",
     ]
 
+    kprojs = _normalize_kaggle_projects(rec.get("kaggle_projects", []))
+    detail_lines.append("")
+    detail_lines.append(f"【关联 Kaggle 训练项目】共 {len(kprojs)} 条历史记录")
+    if not kprojs:
+        detail_lines.append("  （暂无推送记录；激活本档案并向 Kaggle 推送训练任务后会自动登记项目网址）")
+    else:
+        for idx, kp in enumerate(kprojs, start=1):
+            m_lbl = "交互Notebook" if kp.get("mode") == "interactive" else "后台批处理"
+            t_lbl = str(kp.get("pushed_at") or "").replace("T", " ").rstrip("Z")[:16] or "-"
+            detail_lines.append(
+                f"  {idx}. {kp.get('kernel_id')} [{m_lbl} · {kp.get('lora_name') or '-'} · {t_lbl}]\n"
+                f"     {kp.get('url')}"
+            )
+
     return {
         "pinned_icon": "⭐" if rec.get("pinned") else "",
         "compute_label": compute_label,
@@ -853,5 +969,6 @@ def format_profile_summary(profile: dict) -> dict:
         "cloud_src": cloud_src,
         "updated_short": updated_short,
         "category_label": cat_label,
+        "kaggle_projects_count": len(kprojs),
         "detail_text": "\n".join(detail_lines),
     }

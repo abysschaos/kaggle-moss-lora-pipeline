@@ -19,7 +19,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "  OpenMOSS MOSS-Image 本地/云端跨 PC 智能环境配置工具 (v1.10.0)" -ForegroundColor Green
+Write-Host "  OpenMOSS MOSS-Image 本地/云端跨 PC 智能环境配置工具 (v1.10.1)" -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 
 # 1. 初始化资产标准目录

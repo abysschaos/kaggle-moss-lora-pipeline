@@ -36,7 +36,7 @@
 - **三阶时序解耦、真·零拷贝复用与缺模拉取**：支持全盘动态盘符枚举（`A~Z`）、解析 ComfyUI `extra_model_paths.yaml` 共享库与 `HF_HOME` 缓存，自动跳过 `loras/` 目录并支持直接以标准 POSIX 绝对路径传给引擎，**彻底杜绝跨盘偷拷 15~25GB 模型占满 C 盘**；如果缺失核心底模，Tab 3 支持 **【⬇️ 拉取缺失底模】** 直连 Hugging Face 或国内镜像 `hf-mirror.com` 执行 `.part` 断点续传下载；按需路由 Qwen3.5-9B 至 CPU / `cuda-ring`（主机内存 ≥22GB 或 GPU ≥15GB 优先选用 BF16 文本编码器）。
 - **零黑框 Windows 跨机自举与双解释器解耦 (`v1.10.0`)**：开源 C# 启动器 [MossTrainerLauncher.cs](launcher/MossTrainerLauncher.cs) 与 [silent_launcher.pyw](scripts/silent_launcher.pyw) 执行 `Tkinter` 存在性校验与进程秒退 stderr 捕获，彻底杜绝精简版 `python_embeded` 导致的静默闪退，并拆分为 **GUI 解释器** 与 **GPU 训练解释器（`train_python`）**；整合包复用严格走隔离层 `runtime/overlay_site` 与 `PYTHONPATH`，零污染保护别人原有的 ComfyUI 环境；纯净新机支持调用 `uv` 自动包内安装自带 Tk 的 Python 3.12 并按 `nvidia-smi` 动态匹配 `cu130` / `cu128`（RTX 50 `sm120`）/ `cu126` 或 Intel Arc `xpu`（无独显轻薄本自动进入“纯云端轻量模式”免下 3GB PyTorch）。内建 **【🩺 硬件诊断 (Doctor)】**（接通 `kohakumoss-doctor` 排查 MSVC / SDK / `nvcc` 与清除失败内核缓存）、中文路径 Triton/Inductor 安全重定向，以及标题栏 **【🔄 检查更新】**（支持 Release Notes 预览、用户确认、SHA-256 验真、热替换与失败自动回滚）。
 - **原生桌面控制台与 6-Tab 分区看板 (`v1.10.0`)**：1 秒无第三方依赖编译为原生 `MOSS_LoRA_Trainer.exe`（或直接下载免配置的自包含便携包 `MOSS_LoRA_Trainer_v1.10.0_Windows.zip`）；采用 `core/` + `ui/` 解耦架构与深色 `6-Tab` 选项卡工作区，支持在 Tab 1 顶部一键切换 **【目标算力】**（`💻 本机显卡 / ☁️ Kaggle 双卡 T4 / ⚡ Kaggle 单卡 T4`），内置 **9 套黄金预设模板**（5 套画风类默认启用 **EDM2 Power EMA**，`pixel_style` 自动切入 **`RESAMPLE="nearest"`** 最邻近无损缩放，`character`/`multi_char`/`concept` 校准为单流宽 DiT 推荐的 `LoRA+=4.0`），并按双卡 `MAX_TOKENS=9216×2卡` 并发吞吐智能校准 `GradAcc`、$\sqrt{B}$ 学习率、防欠拟合最低步数下限与存盘间隔；内置 **【🗂️ 任务档案管理中心】**、原生实时 Loss / EMA 折线图与四维深度体检 **【🩺 一键体检图集】**。
-- **零代码 Kaggle 云端四模图集直拉与双通道抗断链推进 (`v1.10.0`)**：直接在本地 GUI 的【☁️ 云端遥控】完成 `kaggle.json` 凭据隔离保存，支持 **5 站临时外链 (`url`)**、**HF 私有仓库 (`hf`)**（留空自动建库及一键补装 `huggingface_hub`）、**Cloudflare R2 (`r2`)** 与 **Kaggle 私有 Dataset (`local`)**，云端容器剧本同步支持 `--kohakumoss_ref`、`sm60` (P100) 风险前置告警、T4 `tilelang` 可选加速探测、`MAX_RUN_MINUTES` 超时存盘、`--no-run` 交互式 Notebook 直推与零 API 手动上传导出包。
+- **零代码 Kaggle 云端四模图集直拉与双通道抗断链推进 (`v1.10.1`)**：直接在本地 GUI 的【☁️ 云端遥控】完成 `kaggle.json` 凭据隔离保存与 **HF Access Token 本机标准路径 (`~/.cache/huggingface/token`) 安全持久化**，支持 **5 站临时外链 (`url`)**、**HF 私有仓库 (`hf`)**（留空自动建库及一键补装 `huggingface_hub`）、**Cloudflare R2 (`r2`)** 与 **Kaggle 私有 Dataset (`local`)**，云端容器剧本同步支持 `--kohakumoss_ref`、`sm60` (P100) 风险前置告警、T4 `tilelang` 可选加速探测、`MAX_RUN_MINUTES` 超时存盘、`--no-run` 交互式 Notebook 直推与零 API 手动上传导出包；Tab 5【🗂️ 任务档案】自动登记并展示每次推送的 Kaggle 项目网页，支持一键直达网页及云端/仅本地双模式删除。
 - **全场景断点续炼与中途暂停存盘**：支持 `fresh / resume / init_from` 三大训练模式、双轨同步解析 `safetensors` 头部自动对齐已有架构（完整支持 `lora / loha / lokr / oft / tlora` 与 `TRAIN_NORMS`）、训练中途随时点击【暂停并存盘】安全退出并保留权重，以及每 10 秒后台增量同步导出产物与 `samples/` 预览图到专属目录与 ComfyUI `models/loras/`。
 - **高阶适配器防过拟合、多粒度 JSONL 与蒸馏平滑体系 (`v1.10.0`)**：双轨全面支持 **`lora / loha / lokr / oft / tlora`** 五大适配器与 **`adamw / adamw16 / adamw8bit_kernel / muon`** 四大优化器；支持 **EDM2 Power EMA (`--ema power`)**、**`train.jsonl` + `mix` (`CAPTION_VARIANTS=4`，含 `"short"` 与 `keep_first=1 / underscores=False`)**、`--background (white/gray/black)`、多子集 `loss_weight`、6G/8G 自动禁预览护盾及原底模 Teacher 蒸馏（Dual-T4 DDP 自动降级 `low / 6144`）。
 
@@ -80,7 +80,7 @@ flowchart LR
 ### 方式一：Windows 本地极速上手（3 步零黑框启动）
 
 #### 1. 获取项目代码与发行工具
-- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.0)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.0_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
+- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.1)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.1_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
 
 #### 2. 环境就绪与原生启动器构建
 - **若本机已安装 ComfyUI / 秋叶 / StabilityMatrix / Conda 整合包**：启动器与控制台会自动全盘扫描并将缺失训练包隔离装入 `runtime/overlay_site`（零污染不破坏他人原有整合包）。
@@ -96,7 +96,7 @@ flowchart LR
 | [launch_ui.bat](launch_ui.bat) | 批处理兼容入口 | 用于双击习惯或快捷脚本中转，自动转交 `launch_ui.vbs` 后立即关闭窗口 | 极短闪关 / 否 |
 | [scripts/run_local.ps1](scripts/run_local.ps1) | 交互式 PowerShell CLI | **终端/无人值守调试**：快速检测显卡与默认图集后直接敲回车或输入 `custom` 跑 CLI | 是（终端模式） |
 
-打开图形控制台后，界面按任务划分为左侧 **5 大选项卡**与右侧**实时监控看板**：在【📂 数据与续炼】选择图集并点一次【🩺 一键体检图集】（或启用多子集配平），在【🚀 快速训练】顶部一键套用 8 套实战模板（`艺术画风 / 单人角色 / 多人物配比 / 多画风配比 / 概念与动作 / LoKr 高还原画风 / 小图集防过拟合角色 / Muon 画风加速`）并点击【📐 一键对齐推荐步数】，随后点击【🚀 启动本地极速训练】即可在右侧实时观察 Loss / EMA 曲线，训练完成后权重自动归档到 `output/<lora_name>/` 并可同步至 `ComfyUI/models/loras/`。
+打开图形控制台后，界面按任务划分为左侧 **6 大选项卡**与右侧**实时监控看板**：在【📂 数据与续炼】选择图集并点一次【🩺 一键体检图集】（或启用多子集配平），在【🚀 快速训练】顶部一键套用 9 套实战模板（`艺术画风 / 单人角色 / 多人物配比 / 多画风配比 / 概念与动作 / LoKr 高还原画风 / 像素与极锐硬边 / 小图集防过拟合角色 / Muon 画风加速`）并点击【📐 一键对齐推荐步数】，随后点击【🚀 启动本地极速训练】即可在右侧实时观察 Loss / EMA 曲线，训练完成后权重自动归档到 `output/<lora_name>/` 并可同步至 `ComfyUI/models/loras/`。
 
 ---
 
@@ -240,7 +240,7 @@ python train_local.py `
 
 ```text
 kaggle_moss_lora_pipeline/
-├── VERSION                                    # 单一版本信源 (1.10.0)
+├── VERSION                                    # 单一版本信源 (1.10.1)
 ├── LICENSE                                    # Apache License 2.0 开源协议
 ├── CHANGELOG.md                               # Keep a Changelog 1.1.0 演进记录
 ├── README.md                                  # 项目主文档与全双轨操作指南
@@ -339,9 +339,12 @@ kaggle_moss_lora_pipeline/
 
 ## 更新计划 (Roadmap)
 
-以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.0`）：
+以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.1`）：
 
-### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.0`)
+### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.1`)
+- **✅ 已在 `v1.10.1` 交付 — HF Token 标准路径持久化、档案级 Kaggle 项目管理与核心弹窗/`mix` 布尔热修**：
+  - 新增 HF Access Token 本机标准路径（`~/.cache/huggingface/token`）安全保存、清除与启动自动读取；Tab 5【🗂️ 任务档案】新增【关联 Kaggle 训练项目页面】面板，自动登记历次批处理/交互式推送网址，支持网页直达、载入云端页、**删除云端+本地**（404 自动提醒清理本地）及**仅删本地记录**；
+  - 修复「新建 / 另存任务档案」缺 `sanitize_profile_id` 静默失灵及分段按钮裁切问题，补充全局 Tkinter 回调异常弹窗兜底；修复 `train_moss.py` 与 `train_local.py` 在 `mix` 模板下误用 `json.dumps()` 输出小写 `false` 导致 `cache_text.py` `NameError` 崩溃。
 - **✅ 已在 `v1.10.0` 交付 — 跨 PC 零配置落地架构、真·零拷贝模型复用、硬件工具链诊断与 UI 一键检索确认更新**：
   - 拆分 **GUI 解释器** 与 **GPU 训练解释器 (`train_python`)**，启动器校验 `Tkinter` 与进程秒退捕获，彻底解决 ComfyUI `python_embeded` 双击闪退；复用他人整合包严格走隔离层 `runtime/overlay_site` 与 `PYTHONPATH` 实现零污染兼容；纯净新机支持调用 `uv` 自动拉取带 Tk 的 Python 3.12 并匹配 `cu130`/`cu128`（RTX 50 `sm120`）/`cu126`/Intel Arc `xpu`，无独显轻薄本支持纯云端轻量模式；
   - 废除跨盘复制 15~25GB 底模至 `workspace/models/`，直接传入绝对路径实现真·零拷贝；模型检索支持动态枚举 `A~Z` 盘符、解析 ComfyUI `extra_model_paths.yaml`、`HF_HOME` 并排除 `loras/` 防误认；在 Tab 3 提供 **【⬇️ 拉取缺失底模】**（HF/国内镜像 `hf-mirror` 断点续传）、**【🔍 扫描环境】** 与 **【🩺 硬件诊断 (Doctor)】**（集成 `kohakumoss-doctor` 查 MSVC / SDK / `nvcc` 与失败内核缓存清理）；

@@ -12,6 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.1] - 2026-12-01
+
+### Added
+- **Hugging Face Token 本机标准路径安全持久化（[`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`ui/tab_cloud.py`](ui/tab_cloud.py) / [`ui/app.py`](ui/app.py)）**：
+  - 新增 `get_hf_token_path()`、`read_hf_token()`、`save_hf_token()` 与 `delete_hf_token()`，对齐官方标准路径 `~/.cache/huggingface/token`（支持 `$HF_HOME/token`、`HF_TOKEN_PATH` 与环境变量 `HF_TOKEN` 兼容回退），启动自动回填，依然严格禁止写入 `local_config.json`、`task_profiles/*.json` 或导出包；
+  - Tab 4【☁️ 云端遥控】HF Token 输入栏新增 **【💾 保存 Token】**、**【🗑️ 清除】** 与脱敏状态指示条，避免每次重新粘贴或重复创建 Token。
+- **任务档案关联 Kaggle 训练项目页面历史管理与双模式删除（[`core/task_profiles.py`](core/task_profiles.py) / [`ui/tab_profiles.py`](ui/tab_profiles.py) / [`ui/app.py`](ui/app.py)）**：
+  - 任务档案新增 `kaggle_projects` 历史清单及 `record_profile_kaggle_project()` / `remove_profile_kaggle_project()`，在后台队列与 `--no-run` 免排队交互式 Notebook 推送成功后自动登记 `kernel_id`、完整项目网页 URL、LoRA 名称、推送模式与时间戳（导出便携分享模板 `portable=True` 时自动剥离）；
+  - Tab 5【🗂️ 任务档案】新增独立醒目管理卡片与 5 项快捷操作（**🌐 打开项目网页**、**📋 复制网址**、**🔄 载入到云端页**、**💥 删除云端 + 本地**含远端已不存在 `404` 一键清理本地提示、**🧹 仅删本地记录**适配网页端手动删除后回本地清理）。
+- **静态符号守卫与生成配置回归测试（[`tests/test_task_profiles.py`](tests/test_task_profiles.py) / [`tests/test_presets_and_math.py`](tests/test_presets_and_math.py)）**：
+  - 新增 `ui/` 与 `core/` 全模块 AST 未定义符号扫描测试、`train_moss.py`/`train_local.py` 生成 `.py` 配置布尔字面量可执行测试、以及弹窗三分支创建与 HF Token/Kaggle 项目面板集成测试（总计 47 项自动化测试）。
+
+### Fixed
+- **修复「新建 / 另存任务档案」弹窗点【创建档案】无响应及横幅裁切问题（[`ui/app.py`](ui/app.py) / [`ui/widgets.py`](ui/widgets.py)）**：
+  - 补全 `ui/app.py` 顶部缺失的 `sanitize_profile_id` 导入，修复默认勾选“对齐 LoRA 名”点击【创建档案】触发 `NameError` 在无控制台下静默失灵的严重缺陷；
+  - 全局挂载 `root.report_callback_exception` 异常日记与弹窗兜底，并为新建/编辑/续炼弹窗提交补充 `try/except` 错误反馈；将新建弹窗扩展至 `640x490`（`minsize(620, 460)`）并清理全部过时 `"8 套"` 文案为 `"9 套"`，消除“复制已有档案”分段按钮水平截断。
+- **修复 `mix` 模板下文本缓存报 `NameError: name 'false' is not defined` 崩溃（[`train_moss.py`](train_moss.py) / [`train_local.py`](train_local.py)）**：
+  - 修复双轨配置生成器向 `configs/user/*_data.py` 写入 `CAPTION`（含 `underscores=False` / `shuffle=True`）、`DATASETS` 与 `SAMPLE_PROMPTS` 时误用 `json.dumps()` 输出 JSON 小写 `false`/`true` 导致的 Python 语法/运行崩溃，统一替换为 `repr()` 与 `pprint.pformat(..., sort_dicts=False)`。
+
 ## [1.10.0] - 2026-11-30
 
 ### Added
@@ -397,7 +416,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...HEAD
+[1.10.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...v1.10.1
 [1.10.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.5...v1.9.0

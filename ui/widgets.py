@@ -196,6 +196,7 @@ class SegmentedSelector(tk.Frame):
         command=None,
         font_family: str = None,
         font_size: int = 8,
+        padx: int = 10,
     ):
         c = PALETTE
         super().__init__(parent, bg="#11111b", highlightbackground=c["border"], highlightthickness=1, padx=2, pady=2)
@@ -214,7 +215,7 @@ class SegmentedSelector(tk.Frame):
                 bg=c["card_bg"],
                 fg=c["text_sub"],
                 font=(self._font_family, self._font_size),
-                padx=10,
+                padx=padx,
                 pady=4,
                 cursor="hand2",
             )

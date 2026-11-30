@@ -324,12 +324,35 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
         relief=tk.FLAT,
         font=("Consolas", 8),
     )
-    ent_hf_tok.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(0, 5))
+    ent_hf_tok.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(0, 6), pady=(0, 5))
     HoverTooltip(
         ent_hf_tok,
         "自动建库并上传本地图集需填入具备 Write 权限的 HF Token；仅拉取已有私有仓库填 Read Token 即可。\n"
-        "Token 绝不写入 local_config.json，仅驻留内存并在私有 Kaggle 内核运行时拉取使用。",
+        "点击右侧【💾 保存 Token】将安全存入本机 ~/.cache/huggingface/token（与官方 huggingface_hub 互通，下次启动自动读取）；\n"
+        "Token 绝不写入 local_config.json、任务档案或导出包。",
     )
+    hf_tok_btns = tk.Frame(app.cloud_hf_frame, bg=c["card_bg"])
+    hf_tok_btns.grid(row=1, column=3, sticky="ew", pady=(0, 5))
+    FlatButton(
+        hf_tok_btns,
+        text="💾 保存 Token",
+        bg=c["input_bg"],
+        fg=c["accent_green"],
+        font=(c["font_family"], 8, "bold"),
+        padx=7,
+        pady=3,
+        command=app.save_hf_token_ui,
+    ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+    FlatButton(
+        hf_tok_btns,
+        text="🗑️ 清除",
+        bg=c["input_bg"],
+        fg=c["accent_red"],
+        font=(c["font_family"], 8),
+        padx=7,
+        pady=3,
+        command=app.clear_hf_token_ui,
+    ).pack(side=tk.LEFT)
 
     ToggleButton(
         app.cloud_hf_frame,
@@ -340,7 +363,20 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
         padx=8,
         pady=3,
         command=app.on_cloud_hf_upload_toggle,
-    ).grid(row=2, column=0, columnspan=4, sticky="w")
+    ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 4))
+
+    hf_tok_status_lbl = tk.Label(
+        app.cloud_hf_frame,
+        textvariable=app.var_hf_token_status,
+        bg=c["card_bg"],
+        fg=c["text_sub"],
+        font=(c["font_family"], 8),
+        anchor="w",
+        justify=tk.LEFT,
+        wraplength=540,
+    )
+    hf_tok_status_lbl.grid(row=3, column=0, columnspan=4, sticky="ew")
+    scroll.register_wrap_label(hf_tok_status_lbl)
 
     # 动态源区 R：永久私有仓库二（Cloudflare R2 对象存储私有桶 + SigV4 预签名直链）
     app.cloud_r2_frame = tk.Frame(cfg_card, bg=c["card_bg"], padx=8, pady=6)

@@ -7,6 +7,7 @@ import zipfile
 import subprocess
 import time
 import json
+import pprint
 import argparse
 import threading
 from pathlib import Path
@@ -23,7 +24,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.0"
+    return "1.10.1"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:
@@ -1824,8 +1825,8 @@ if req_cap_tpl == "mix" or (req_cap_tpl == "auto" and cloud_has_jsonl):
         "CAPTION = {\n"
         '    "template": "mix",\n'
         f'    "p_nl": {p_nl_val},\n'
-        f'    "nl": {json.dumps(nl_tpl_dict, ensure_ascii=False)},\n'
-        f'    "tags": {json.dumps(tags_tpl_dict, ensure_ascii=False)},\n'
+        f'    "nl": {repr(nl_tpl_dict)},\n'
+        f'    "tags": {repr(tags_tpl_dict)},\n'
         "}"
     )
 else:
@@ -1850,7 +1851,7 @@ if effective_text_device == "cuda-ring":
 else:
     te_kwargs_str = f'TEXT_ENCODER_KWARGS = {{"path": WEIGHTS, "device": "{effective_text_device}"}}'
 
-datasets_repr = json.dumps(cloud_dataset_entries, indent=4, ensure_ascii=False)
+datasets_repr = pprint.pformat(cloud_dataset_entries, indent=4, width=120, sort_dicts=False)
 data_cfg_content = f"""
 data_root = "/tmp/workspace_dataset"
 WEIGHTS = "/tmp/models"
@@ -1923,7 +1924,7 @@ if effective_sample_every > 0:
         resolved_sample_prompt = f"A high quality digital artwork of {trig_part}1girl, solo, expressive lighting, detailed background"
     sample_block_str = (
         f"SAMPLE_EVERY = {effective_sample_every}\n"
-        f"SAMPLE_PROMPTS = {json.dumps([resolved_sample_prompt], ensure_ascii=False)}\n"
+        f"SAMPLE_PROMPTS = {repr([resolved_sample_prompt])}\n"
         'SAMPLE_NEGATIVE = ""\n'
         "SAMPLE_STEPS = 30\n"
         "SAMPLE_CFG = 3.5\n"

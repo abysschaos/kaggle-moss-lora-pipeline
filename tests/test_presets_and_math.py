@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.10.0")
-        self.assertEqual(train_local._load_app_version(), "1.10.0")
+        self.assertEqual(ver, "1.10.1")
+        self.assertEqual(train_local._load_app_version(), "1.10.1")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)
@@ -1038,6 +1038,50 @@ class PresetsAndMathTest(unittest.TestCase):
             offset += nbytes
         hdr_bytes = json.dumps(header).encode("utf-8")
         return struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + (b"\x00" * offset)
+
+    def test_generated_python_configs_use_valid_python_booleans_not_json(self):
+        """回归守卫：train_moss / train_local 生成 *_data.py 与 *.py 配置必须使用 Python repr/pformat（False/True），严禁用 json.dumps 输出 false/true。"""
+        import pprint
+
+        for rel in ("train_moss.py", "train_local.py"):
+            src = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("json.dumps(nl_tpl_dict", src, f"{rel} 仍使用 json.dumps 写 nl_tpl_dict")
+            self.assertNotIn("json.dumps(tags_tpl_dict", src, f"{rel} 仍使用 json.dumps 写 tags_tpl_dict")
+            self.assertNotIn("json.dumps(cloud_dataset_entries", src)
+            self.assertNotIn("json.dumps(dataset_entries", src)
+            self.assertNotIn("json.dumps([resolved_sample_prompt]", src)
+
+        nl_tpl_dict = {"template": "nl", "p_short": 0.35}
+        tags_tpl_dict = {
+            "template": "tags",
+            "keep_first": 1,
+            "underscores": False,
+            "shuffle": True,
+            "tag_dropout": 0.1,
+        }
+        entries = [{"name": "demo", "path": "demo_dir", "repeats": 4, "loss_weight": 1.0, "is_enabled": True}]
+        sample_prompt = "A girl, 'calm' smile"
+        code = (
+            "CAPTION = {\n"
+            '    "template": "mix",\n'
+            '    "p_nl": 0.75,\n'
+            f'    "nl": {repr(nl_tpl_dict)},\n'
+            f'    "tags": {repr(tags_tpl_dict)},\n'
+            "}\n"
+            f"DATASETS = {pprint.pformat(entries, indent=4, width=120, sort_dicts=False)}\n"
+            f"SAMPLE_PROMPTS = {repr([sample_prompt])}\n"
+        )
+        self.assertIn(": False", code)
+        self.assertIn(": True", code)
+        self.assertNotIn(": false", code)
+        self.assertNotIn(": true", code)
+        ns = {}
+        exec(compile(code, "<generated_cfg>", "exec"), ns)
+        self.assertIs(ns["CAPTION"]["tags"]["underscores"], False)
+        self.assertIs(ns["CAPTION"]["tags"]["shuffle"], True)
+        self.assertEqual(ns["CAPTION"]["nl"]["p_short"], 0.35)
+        self.assertIs(ns["DATASETS"][0]["is_enabled"], True)
+        self.assertEqual(ns["SAMPLE_PROMPTS"], [sample_prompt])
 
 
 if __name__ == "__main__":

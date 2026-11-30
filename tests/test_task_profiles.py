@@ -71,7 +71,7 @@ class TaskProfilesTests(unittest.TestCase):
             "lokr_factor": "16",
             "lokr_full_matrix": True,
             "data_dir": "D:/my_datasets/art1",
-            "output_dir": "C:/gravityanti/output",
+            "output_dir": "D:/my_outputs/moss_lora",
             "comfy_models_dir": "C:/ComfyUI/models",
             "transformer_path": "C:/ComfyUI/models/moss.safetensors",
             "kaggle_username": "my_user",

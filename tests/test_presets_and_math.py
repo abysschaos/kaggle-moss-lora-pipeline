@@ -753,24 +753,24 @@ class PresetsAndMathTest(unittest.TestCase):
                 # 实测 TagTemplate(keep_first=1, underscores=False) 50 次采样触发词下划线与 0 号位 100% 不丢失
                 row = CatalogRow(
                     id=0,
-                    locator="duskming_01.png",
+                    locator="sample_01.png",
                     w=1024,
                     h=1024,
-                    tags=["duskming_style", "1girl", "blue_hair", "rainy_street"],
-                    caption_nl="duskming_style, A long natural language scene.",
-                    json={"short": "duskming_style, A short portrait."},
+                    tags=["sample_artist_style", "1girl", "blue_hair", "rainy_street"],
+                    caption_nl="sample_artist_style, A long natural language scene.",
+                    json={"short": "sample_artist_style, A short portrait."},
                 )
                 tag_tpl = TagTemplate(keep_first=1, underscores=False, shuffle=True, tag_dropout=0.25)
                 rng = np.random.default_rng(42)
                 for _ in range(50):
                     rendered = tag_tpl.render(row, rng)
-                    self.assertTrue(rendered.startswith("duskming_style"), rendered)
+                    self.assertTrue(rendered.startswith("sample_artist_style"), rendered)
 
                 # 实测 MixTemplate + NaturalTemplate(p_short=0.35) 在多次变体渲染下同时命中完整 caption、short 与 tags
                 nl_tpl = NaturalTemplate(p_short=0.35)
                 nl_seen = {nl_tpl.render(row, np.random.default_rng(seed)) for seed in range(24)}
-                self.assertIn("duskming_style, A long natural language scene.", nl_seen)
-                self.assertIn("duskming_style, A short portrait.", nl_seen)
+                self.assertIn("sample_artist_style, A long natural language scene.", nl_seen)
+                self.assertIn("sample_artist_style, A short portrait.", nl_seen)
 
                 mix_tpl = MixTemplate(
                     p_nl=0.75,
@@ -778,9 +778,9 @@ class PresetsAndMathTest(unittest.TestCase):
                     tags={"template": "tags", "keep_first": 1, "underscores": False, "shuffle": True, "tag_dropout": 0.1},
                 )
                 mix_seen = [mix_tpl.render(row, np.random.default_rng(seed)) for seed in range(30)]
-                self.assertTrue(all(x.startswith("duskming_style") for x in mix_seen))
-                self.assertIn("duskming_style, A short portrait.", mix_seen)
-                self.assertIn("duskming_style, A long natural language scene.", mix_seen)
+                self.assertTrue(all(x.startswith("sample_artist_style") for x in mix_seen))
+                self.assertIn("sample_artist_style, A short portrait.", mix_seen)
+                self.assertIn("sample_artist_style, A long natural language scene.", mix_seen)
             finally:
                 sys.path[:] = sys_bak
                 for mname in list(sys.modules):

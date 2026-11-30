@@ -10,7 +10,7 @@ $Host.UI.RawUI.WindowTitle = "OpenMOSS MOSS-Image Local LoRA Trainer"
 $projectRoot = (Get-Item $PSScriptRoot\..).FullName
 Set-Location $projectRoot
 
-$appVersion = "1.2.2"
+$appVersion = "1.10.0"
 $versionFile = Join-Path $projectRoot "VERSION"
 if (Test-Path $versionFile) {
     $rawVer = (Get-Content $versionFile -Raw -Encoding UTF8).Trim()
@@ -72,7 +72,7 @@ $outputDir = ".\output"
 
 Write-Host "`n[2/4] Checking Local Dataset Assets..." -ForegroundColor Yellow
 if (Test-Path $defaultDataDir) {
-    $imgCount = (Get-ChildItem $defaultDataDir -Include *.jpg,*.jpeg,*.png,*.webp -File -ErrorAction SilentlyContinue).Count
+    $imgCount = (Get-ChildItem $defaultDataDir -Include *.jpg,*.jpeg,*.png,*.webp,*.bmp -File -ErrorAction SilentlyContinue).Count
     $txtCount = (Get-ChildItem $defaultDataDir -Filter *.txt -File -ErrorAction SilentlyContinue).Count
     Write-Host " [OK] Found Dataset at: $defaultDataDir ($imgCount images, $txtCount txt captions)" -ForegroundColor Green
 } else {

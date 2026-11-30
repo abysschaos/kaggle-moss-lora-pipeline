@@ -57,4 +57,19 @@ __all__ = [
 ]
 
 if __name__ == "__main__":
-    run_gui()
+    try:
+        run_gui()
+    except Exception:
+        import traceback
+
+        err_log = os.environ.get("MOSS_STARTUP_ERROR_LOG", "").strip()
+        if err_log:
+            try:
+                from pathlib import Path
+
+                p = Path(err_log)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(traceback.format_exc(), encoding="utf-8")
+            except Exception:
+                pass
+        raise

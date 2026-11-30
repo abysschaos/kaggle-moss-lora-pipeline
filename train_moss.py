@@ -23,7 +23,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.9.1"
+    return "1.10.0"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:
@@ -348,6 +348,8 @@ parser.add_argument("--hf_token", type=str, default="",
                     help="Optional Hugging Face access token (prefer HF_TOKEN env or Kaggle Secrets)")
 parser.add_argument("--max_run_minutes", type=int, default=int(os.environ.get("MAX_RUN_MINUTES", "540")),
                     help="Graceful auto-save & exit time limit in minutes before Kaggle 12h timeout (0=disable, default: 540)")
+parser.add_argument("--kohakumoss_ref", type=str, default=os.environ.get("KOHAKUMOSS_REF", "main"),
+                    help="Git branch/tag/commit SHA to clone for KohakuMossTrainer (default: main)")
 parser.add_argument("--config_json", type=str, default=os.environ.get("CLOUD_CONFIG_JSON", ""),
                     help="Optional JSON file path or JSON object string of GUI hyperparameter overrides")
 parser.add_argument("--dry_config_check", action="store_true", default=False,
@@ -477,6 +479,12 @@ try:
         sm_major, sm_minor = int(props.major), int(props.minor)
         bf16_supported = (sm_major >= 8)
         print(f"Primary GPU: {gpu_name} (sm{sm_major}{sm_minor}) | Native BF16 Supported (sm>=80): {bf16_supported}")
+        if (sm_major * 10 + sm_minor) < 70:
+            print(
+                f" [ARCHITECTURE WARNING] Detected {gpu_name} (sm{sm_major}{sm_minor} < sm70 Pascal/older)! "
+                "Modern PyTorch CUDA 12.8+ wheels and KohakuMossTrainer kernels drop sm60 (P100) support. "
+                "Switch Kaggle Accelerator to 'GPU T4 x2' (or T4 x1, sm75) if kernel execution fails."
+            )
         if args.gpus == "auto":
             active_gpus = 2 if (sys.platform.startswith("linux") and gpu_count >= 2) else 1
         else:
@@ -1121,17 +1129,24 @@ else:
 
 cloud_audit_summary = _audit_cloud_dataset_folders(staged_audit_dirs, max_tokens_val, args.resolution)
 
-# 4. 克隆并安装 KohakuMossTrainer
+# 4. 克隆并安装 KohakuMossTrainer（支持指定稳定分支/Commit SHA + 浅克隆加速冷启动）
 print("\n>>> Setting up KohakuMossTrainer framework...")
 trainer_dir = "/tmp/KohakuMossTrainer"
+km_ref = str(getattr(args, "kohakumoss_ref", "main") or "main").strip() or "main"
 if not os.path.exists(trainer_dir):
-    subprocess.run(["git", "clone", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", trainer_dir], check=True)
+    if km_ref == "main":
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", trainer_dir], check=True)
+    else:
+        subprocess.run(["git", "clone", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", trainer_dir], check=True)
+        subprocess.run(["git", "-C", trainer_dir, "checkout", km_ref], check=True)
 
 pyproject_path = os.path.join(trainer_dir, "pyproject.toml")
 if os.path.exists(pyproject_path):
     with open(pyproject_path, "r", encoding="utf-8") as f:
         pyproject_content = f.read()
-    patched_content = re.sub(r'\"torch<[^\"]+\"', '\"torch>=2.0\"', pyproject_content)
+    patched_content = re.sub(r'\"torch[^\"a-zA-Z]*[^\"]*\"', '\"torch>=2.0\"', pyproject_content)
+    if patched_content == pyproject_content:
+        patched_content = re.sub(r'\"torch[<>!=~][^\"]*\"', '\"torch>=2.0\"', pyproject_content)
     with open(pyproject_path, "w", encoding="utf-8") as f:
         f.write(patched_content)
     print("Patched KohakuMossTrainer pyproject.toml: PyTorch constraint relaxed.")
@@ -1344,7 +1359,20 @@ if os.path.exists(tpl_py_file):
 
 os.chdir(trainer_dir)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "--no-deps", "-e", "."], check=True)
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "kohaku-engine", "kohakuvault", "lycoris-lora", "anyschedule"], check=True)
+# 保留容器预装 torch/CUDA 栈不被覆盖，同时补齐并校准满足最低版本门槛的核心训练依赖
+subprocess.run([
+    sys.executable, "-m", "pip", "install", "-q",
+    "--upgrade", "--upgrade-strategy", "only-if-needed",
+    "kohaku-engine", "kohakuvault>=1.1", "lycoris-lora>=4.1.3", "anyschedule", "packaging",
+], check=True)
+if (sm_major * 10 + sm_minor) in (70, 75):
+    try:
+        import importlib.util as _iu
+        if _iu.find_spec("tilelang") is None:
+            print(" [T4/Volta Kernel] Attempting optional non-blocking tilelang installation for sm70/sm75 acceleration...")
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tilelang>=0.1.15"], check=False)
+    except Exception:
+        pass
 
 # 6. 全链路核心 AI 库预检断言
 print("\n>>> Running pre-flight import checks for core AI libraries...")

@@ -49,7 +49,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.9.1"
+    return "1.10.0"
 
 
 APP_VERSION = _load_app_version()
@@ -66,84 +66,45 @@ def sanitize_path(p: str) -> str:
     return Path(p).resolve().as_posix()
 
 def find_broad_comfy_paths():
-    """全自动宽域智能检索本地 ComfyUI 模型库与 Python 解释器路径。
-    自动覆盖：环境变量、相对路径、系统常见盘符根目录与常用下载目录下的 ComfyUI 便携版或各类独立环境。
-    完全杜绝任何个人绝对路径的硬编码，确保开源泛用性与隐私安全。
-    """
+    """全自动宽域智能检索本地 ComfyUI 模型库与 Python 解释器路径（覆盖全盘符、extra_model_paths.yaml 与主流整合包）。"""
+    found_models = []
+    found_pythons = []
+    try:
+        from core.env_manager import discover_ai_model_roots, discover_python_candidates
+
+        found_models = discover_ai_model_roots("", include_drive_scan=True)
+        py_cands = discover_python_candidates("", "", include_drive_scan=True)
+        found_pythons = [Path(c["path"]) for c in py_cands if c.get("path")]
+        if found_models or found_pythons:
+            return found_models, found_pythons
+    except Exception:
+        pass
+
+    # 回退保底逻辑（严格基于脚本所在目录而非当前工作目录）
+    project_root = Path(__file__).resolve().parent
     candidates = []
-    
-    # 1. 检查环境变量
-    for env_key in ["COMFYUI_PATH", "COMFY_PATH", "COMFYUI_MODELS"]:
+    for env_key in ["COMFYUI_PATH", "COMFY_PATH", "COMFYUI_MODELS", "KOHAKUMOSS_WEIGHTS"]:
         val = os.environ.get(env_key)
         if val and os.path.exists(val):
             p = Path(val)
             if p.is_dir() and p not in candidates:
                 candidates.append(p)
-
-    # 2. 检查项目同级与上级相对路径
-    current = Path(".").resolve()
-    for parent in [current, current.parent, current.parent.parent]:
+    for parent in [project_root, project_root.parent, project_root.parent.parent]:
         try:
             for p in parent.glob("*[Cc]omfy*"):
                 if p.is_dir() and p not in candidates:
                     candidates.append(p)
         except Exception:
             pass
-
-    # 3. 扫描 Windows 常见驱动器 (C:, D:, E:, F:, G:) 的一到两级目录
-    for drive_letter in ["C", "D", "E", "F", "G"]:
-        drive_root = Path(f"{drive_letter}:/")
-        if not drive_root.exists():
-            continue
-        try:
-            for p in drive_root.glob("*[Cc]omfy*"):
-                if p.is_dir() and p not in candidates:
-                    candidates.append(p)
-        except Exception:
-            pass
-        try:
-            for p in drive_root.glob("*/*[Cc]omfy*"):
-                if p.is_dir() and p not in candidates:
-                    candidates.append(p)
-        except Exception:
-            pass
-
-    # 4. 扫描用户当前主目录 (Downloads, Desktop)
-    home = Path.home()
-    for sub in ["Downloads", "Desktop"]:
-        sp = home / sub
-        if sp.exists():
-            try:
-                for p in sp.glob("*[Cc]omfy*"):
-                    if p.is_dir() and p not in candidates:
-                        candidates.append(p)
-                for p in sp.glob("*/*[Cc]omfy*"):
-                    if p.is_dir() and p not in candidates:
-                        candidates.append(p)
-            except Exception:
-                pass
-
-    found_models = []
-    found_pythons = []
-
     for base in candidates:
-        # 探测模型库目录
         for m_pat in ["models", "ComfyUI/models", "*/ComfyUI/models"]:
-            try:
-                for m in base.glob(m_pat):
-                    if m.is_dir() and m not in found_models:
-                        found_models.append(m)
-            except Exception:
-                pass
-        # 探测 Python 解释器
-        for py_pat in ["python/python.exe", "python_embeded/python.exe", "*/python/python.exe"]:
-            try:
-                for py in base.glob(py_pat):
-                    if py.is_file() and py not in found_pythons:
-                        found_pythons.append(py)
-            except Exception:
-                pass
-
+            for m in base.glob(m_pat):
+                if m.is_dir() and m not in found_models:
+                    found_models.append(m)
+        for py_pat in ["python/python.exe", "python_embeded/python.exe", "python_embedded/python.exe", "venv/Scripts/python.exe", "*/python/python.exe", "*/python_embeded/python.exe"]:
+            for py in base.glob(py_pat):
+                if py.is_file() and py not in found_pythons:
+                    found_pythons.append(py)
     return found_models, found_pythons
 
 def _get_host_ram_gb() -> float:
@@ -225,8 +186,25 @@ def _match_ranked_safetensors(files: list, rules: list):
     return None
 
 
-def probe_local_models(comfy_models_dir: str = None, prefer_bf16_te: bool = False) -> dict:
-    """智能检索本地已有的 MOSS-Image 底模、文本编码器与 VAE（优先指定目录与 ./models，缺失时再宽域扫盘，全程零云端拉取）。"""
+def _is_excluded_model_path(sf_path: Path, root_dir: Path) -> bool:
+    """排除 loras/controlnet/embeddings 等非底座目录，防止 LoRA 文件被误识别为 5B 底模。"""
+    excluded = {"loras", "lora", "lycoris", "embeddings", "embedding", "controlnet", "hypernetworks", "upscale_models", "esrgan", "ipadapter"}
+    try:
+        rel_parts = [part.lower() for part in sf_path.relative_to(root_dir).parts[:-1]]
+        return any(part in excluded for part in rel_parts)
+    except Exception:
+        return any(part.lower() in excluded for part in sf_path.parts[:-1])
+
+
+def probe_local_models(
+    comfy_models_dir: str = None,
+    prefer_bf16_te: bool = False,
+    enforce_min_size: bool = False,
+) -> dict:
+    """
+    智能检索本地已有的 MOSS-Image 底模、文本编码器与 VAE（优先指定目录、extra_model_paths.yaml 与 ./models，
+    缺失时宽域扫盘；主动过滤 loras/controlnet 目录，支持可选体积阈值防误匹配）。
+    """
     found = {
         "transformer": None,
         "text_encoder": None,
@@ -277,39 +255,74 @@ def probe_local_models(comfy_models_dir: str = None, prefer_bf16_te: bool = Fals
         "*flux2*vae*small*.safetensors",
         "*flux2*vae*.safetensors",
         "*moss*vae*.safetensors",
+        "ae.safetensors",
     ]
+
+    min_bytes = {
+        "transformer": 1_500_000_000 if enforce_min_size else 0,
+        "text_encoder": 1_500_000_000 if enforce_min_size else 0,
+        "vae": 50_000_000 if enforce_min_size else 0,
+    }
+
+    def _filter_by_size(files: list, threshold: int) -> list:
+        if threshold <= 0:
+            return files
+        kept = []
+        for f in files:
+            try:
+                if f.stat().st_size >= threshold:
+                    kept.append(f)
+            except OSError:
+                pass
+        return kept
 
     def _scan_root_dirs(dirs_to_scan: list):
         for sdir in dirs_to_scan:
             if not sdir.exists():
                 continue
             try:
-                all_sf = sorted(sdir.rglob("*.safetensors"))
+                raw_sf = sorted(sdir.rglob("*.safetensors"))
             except Exception:
-                all_sf = []
+                raw_sf = []
+            all_sf = [p for p in raw_sf if not _is_excluded_model_path(p, sdir)]
             if not all_sf:
                 continue
             if not found["transformer"]:
-                found["transformer"] = _match_ranked_safetensors(all_sf, heal_candidates)
+                found["transformer"] = _match_ranked_safetensors(_filter_by_size(all_sf, min_bytes["transformer"]), heal_candidates)
             if not found["text_encoder"]:
-                found["text_encoder"] = _match_ranked_safetensors(all_sf, text_candidates)
+                found["text_encoder"] = _match_ranked_safetensors(_filter_by_size(all_sf, min_bytes["text_encoder"]), text_candidates)
             if not found["vae"]:
-                found["vae"] = _match_ranked_safetensors(all_sf, vae_candidates)
+                # ae.safetensors 仅匹配 vae 目录下的文件或显式带 flux2/moss 名称的文件
+                vae_pool = [
+                    p for p in _filter_by_size(all_sf, min_bytes["vae"])
+                    if p.name.lower() != "ae.safetensors" or "vae" in str(p.parent).lower()
+                ]
+                found["vae"] = _match_ranked_safetensors(vae_pool, vae_candidates)
             if found["transformer"] and found["text_encoder"] and found["vae"]:
                 return True
         return False
 
+    project_root = Path(__file__).resolve().parent
     primary_dirs = []
     if comfy_models_dir and os.path.exists(comfy_models_dir):
-        primary_dirs.append(Path(comfy_models_dir).resolve())
-    local_models = Path("./models").resolve()
+        cm_path = Path(comfy_models_dir).resolve()
+        primary_dirs.append(cm_path)
+        try:
+            from core.env_manager import parse_comfy_extra_model_paths
+
+            for yroot in (cm_path, cm_path.parent, cm_path / "ComfyUI"):
+                for extra_d in parse_comfy_extra_model_paths(yroot):
+                    if extra_d not in primary_dirs:
+                        primary_dirs.append(extra_d)
+        except Exception:
+            pass
+    local_models = (project_root / "models").resolve()
     if local_models.exists() and local_models not in primary_dirs:
         primary_dirs.append(local_models)
 
     if _scan_root_dirs(primary_dirs):
         return found
 
-    # 仅在主目录未能集齐 3 个核心文件时，才触发全盘宽域扫描 ComfyUI 安装库
     broad_models, _ = find_broad_comfy_paths()
     extra_dirs = [bm.resolve() for bm in broad_models if bm.resolve() not in primary_dirs]
     _scan_root_dirs(extra_dirs)
@@ -319,11 +332,13 @@ def apply_compatibility_patches(trainer_dir: Path):
     """为本地环境注入全套自愈补丁，解决 PyTorch 2.11 加速器接口缺失与调度器防御断言。"""
     print_banner("Applying Environment and Compatibility Patches")
     
-    # 1. 放宽 pyproject.toml 中的 torch 版本限制
+    # 1. 放宽 pyproject.toml 中的 torch 版本限制（兼容 torch<... 与 torch>=2.13,<2.15）
     pyproject_path = trainer_dir / "pyproject.toml"
     if pyproject_path.exists():
         content = pyproject_path.read_text(encoding="utf-8")
-        patched = re.sub(r'\"torch<[^\"]+\"', '\"torch>=2.0\"', content)
+        patched = re.sub(r'\"torch[^\"a-zA-Z]*[^\"]*\"', '\"torch>=2.0\"', content)
+        if patched == content:
+            patched = re.sub(r'\"torch[<>!=~][^\"]*\"', '\"torch>=2.0\"', content)
         pyproject_path.write_text(patched, encoding="utf-8")
         print(" [OK] Relaxed pyproject.toml torch version constraint.")
 
@@ -1751,12 +1766,25 @@ def _apply_checkpoint_spec_alignment(args, l_info: dict, mode_tag: str):
             print(f" [{mode_tag} Auto-Align] Aligned LoKr Decompose Both {args.lokr_decompose_both} -> {bool(l_info['lokr_decompose_both'])}")
             args.lokr_decompose_both = bool(l_info["lokr_decompose_both"])
 
-def _ensure_local_trainer_deps(trainer_dir: Path) -> bool:
+def _ensure_local_trainer_deps(trainer_dir: Path, project_root: Path = None) -> bool:
     """
-    先于本地 Python 环境核验 kohakumoss 可编辑链接与 5 项核心运行时依赖是否已完整就绪。
-    全部就绪时直接跳过 pip install（实现零网络/秒级启动）；返回 True 表示跳过了 pip。
+    非侵入式核验 kohakumoss（支持 PYTHONPATH 直接加载 trainer_dir/src）与核心运行时依赖。
+    复用他人整合包时仅往项目隔离目录 runtime/overlay_site 补齐缺失依赖，绝不修改宿主 site-packages。
     """
-    required_pkgs = ("kohaku-engine", "kohakuvault", "lycoris-lora", "anyschedule", "safetensors")
+    proj = project_root or Path(__file__).resolve().parent
+    src_path = str((trainer_dir / "src").resolve())
+    overlay_dir = proj / "runtime" / "overlay_site"
+    for p_entry in (str(overlay_dir.resolve()), src_path):
+        if os.path.isdir(p_entry) and p_entry not in sys.path:
+            sys.path.insert(0, p_entry)
+
+    required_pkgs = (
+        ("kohaku-engine", "kohaku-engine"),
+        ("kohakuvault", "kohakuvault>=1.1"),
+        ("lycoris-lora", "lycoris-lora>=4.1.3"),
+        ("anyschedule", "anyschedule"),
+        ("safetensors", "safetensors"),
+    )
     trainer_ok = False
     try:
         spec = importlib.util.find_spec("kohakumoss")
@@ -1767,28 +1795,27 @@ def _ensure_local_trainer_deps(trainer_dir: Path) -> bool:
     except Exception:
         trainer_ok = False
 
-    missing_pkgs = []
-    for pkg in required_pkgs:
+    missing_specs = []
+    for pkg_name, pkg_spec in required_pkgs:
         try:
-            importlib.metadata.distribution(pkg)
+            importlib.metadata.distribution(pkg_name)
         except Exception:
-            missing_pkgs.append(pkg)
+            missing_specs.append(pkg_spec)
 
-    if trainer_ok and not missing_pkgs:
-        print(" [Local Check] kohakumoss editable link & all runtime dependencies ready -> skipping pip install.")
+    if trainer_ok and not missing_specs:
+        print(" [Local Check] kohakumoss (non-invasive src/overlay) & runtime dependencies ready -> skipping pip install.")
         return True
 
-    if not trainer_ok:
-        print(" [Local Install] Registering editable KohakuMossTrainer package (--no-deps)...")
+    if missing_specs:
+        overlay_dir.mkdir(parents=True, exist_ok=True)
+        print(f" [Local Overlay] Installing missing trainer deps into isolated {overlay_dir}: {', '.join(missing_specs)}")
         subprocess.run([
-            sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "--no-deps", "-e", str(trainer_dir)
+            sys.executable, "-m", "pip", "install", "-q", "--target", str(overlay_dir), *missing_specs
         ], creationflags=_NO_WINDOW, check=True)
-
-    if missing_pkgs:
-        print(f" [Local Install] Installing missing dependencies: {', '.join(missing_pkgs)}")
-        subprocess.run([
-            sys.executable, "-m", "pip", "install", "-q", "--no-deps", *missing_pkgs
-        ], creationflags=_NO_WINDOW, check=True)
+        for dup in ("torch", "torchvision", "torchaudio"):
+            dup_p = overlay_dir / dup
+            if dup_p.exists():
+                shutil.rmtree(dup_p, ignore_errors=True)
 
     return False
 
@@ -1934,11 +1961,20 @@ def main():
                         help="T-LoRA minimum active rank kept at highest noise timesteps (default: 1)")
     parser.add_argument("--tlora_alpha", type=float, default=1.0,
                         help="T-LoRA timestep rank mask curve exponent alpha (default: 1.0)")
+    parser.add_argument("--gpu_device", type=str, default="auto",
+                        help="Target GPU device index (e.g. '0', '1', or 'auto')")
     args = parser.parse_args()
 
     project_root = Path(__file__).resolve().parent
     workspace_dir = project_root / "workspace"
     workspace_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from core.env_manager import get_safe_ascii_cache_env
+
+        for _ek, _ev in get_safe_ascii_cache_env(project_root, getattr(args, "gpu_device", "auto")).items():
+            os.environ[_ek] = _ev
+    except Exception:
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     
     # 计算以用户自定义 LoRA 名称命名的专属产出文件夹（延后至实际产出权重或摘要时创建，避免早退留空目录）
     base_output_dir = Path(args.output_dir).resolve()
@@ -1961,30 +1997,46 @@ def main():
     try:
         import torch
         import torchvision
+        is_xpu = False
         print(f"PyTorch Version: {torch.__version__} | CUDA Available: {torch.cuda.is_available()}")
         if torch.cuda.is_available():
             gpu_name = torch.cuda.get_device_name(0)
             props = torch.cuda.get_device_properties(0)
             total_vram = props.total_memory / (1024**3)
             sm_major, sm_minor = int(props.major), int(props.minor)
+            sm_num = sm_major * 10 + sm_minor
             bf16_ok = (sm_major >= 8)
             print(f"GPU: {gpu_name} (sm{sm_major}{sm_minor}) | VRAM: {total_vram:.2f} GB | Host RAM: {total_ram_gb:.1f} GB | Native BF16 (sm>=80): {bf16_ok}")
+            if sm_num < 70:
+                print(f"ERROR: GPU architecture sm{sm_num} ({gpu_name}) < sm70 (Volta/Turing). KohakuMossTrainer requires >= sm70 or Intel Arc XPU. Consider using Kaggle Cloud tab instead.")
+                sys.exit(1)
             if args.precision == "bf16" and not bf16_ok:
                 print(">>> NOTICE: Current GPU does not support native BF16 (e.g. Turing/Pascal). Falling back to FP16 automatically!")
                 args.precision = "fp16"
-            if args.text_device == "auto":
-                if total_vram <= 10.0:
-                    args.text_device = "cpu"
-                elif total_vram <= 20.0:
-                    args.text_device = "cuda-ring"
-                else:
-                    args.text_device = "cuda"
-            if total_vram < 10.0 and args.text_device in ("cuda", "cuda-ring"):
-                print(f">>> NOTICE: GPU VRAM is under 10GB. Switching text_device ({args.text_device}) to CPU to prevent OOM!")
-                args.text_device = "cpu"
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            is_xpu = True
+            gpu_name = torch.xpu.get_device_name(0)
+            props = torch.xpu.get_device_properties(0)
+            total_vram = props.total_memory / (1024**3)
+            sm_major, sm_minor = 8, 0
+            print(f"GPU (Intel Arc XPU): {gpu_name} | VRAM: {total_vram:.2f} GB | Host RAM: {total_ram_gb:.1f} GB | Enforcing BF16")
+            if args.precision == "fp16":
+                print(">>> NOTICE: Intel Arc XPU drifts under FP16 kahan writeback; switching compute precision to BF16 automatically!")
+                args.precision = "bf16"
         else:
-            print("ERROR: CUDA device not detected! Exiting...")
+            print("ERROR: Neither CUDA nor Intel XPU device detected! Use Kaggle Cloud tab on CPU-only PCs.")
             sys.exit(1)
+
+        if args.text_device == "auto":
+            if total_vram <= 10.0:
+                args.text_device = "cpu"
+            elif total_vram <= 20.0:
+                args.text_device = "cuda-ring" if not is_xpu else "cpu"
+            else:
+                args.text_device = "cuda" if not is_xpu else "cpu"
+        if total_vram < 10.0 and args.text_device in ("cuda", "cuda-ring"):
+            print(f">>> NOTICE: GPU VRAM is under 10GB. Switching text_device ({args.text_device}) to CPU to prevent OOM!")
+            args.text_device = "cpu"
     except Exception as e:
         print(f"Error checking PyTorch/CUDA environment: {e}")
         sys.exit(1)
@@ -2032,35 +2084,15 @@ def main():
             "Missing core weights! Ensure MOSS-Image DiT, Qwen3.5-9B, and FLUX.2 VAE exist or specify their paths explicitly."
         )
 
-    # 构建统一模型映射目录 (便于 KohakuMossTrainer 结构化索引)
-    models_stage_dir = workspace_dir / "models"
-    diff_stage = models_stage_dir / "diffusion_models"
-    text_stage = models_stage_dir / "text_encoders"
-    vae_stage = models_stage_dir / "vae"
-    for d in [diff_stage, text_stage, vae_stage]:
-        d.mkdir(parents=True, exist_ok=True)
-
-    target_transformer = diff_stage / weights_info["transformer"].name
-    target_text = text_stage / weights_info["text_encoder"].name
-    target_vae = vae_stage / weights_info["vae"].name
-
-    for stage_dir, src, dst in [
-        (diff_stage, weights_info["transformer"], target_transformer),
-        (text_stage, weights_info["text_encoder"], target_text),
-        (vae_stage, weights_info["vae"], target_vae),
-    ]:
-        # 清理目录中残留的其他旧同名版本底模，避免 KohakuMossTrainer 默认列表命中非用户选定权重
-        for old_sf in stage_dir.glob("*.safetensors"):
-            if old_sf.name != dst.name:
-                try:
-                    old_sf.unlink()
-                except Exception:
-                    pass
-        if not dst.exists():
-            try:
-                os.link(str(src), str(dst))
-            except Exception:
-                shutil.copyfile(str(src), str(dst))
+    # 直接以标准绝对路径直连三个核心模型文件（KohakuMossTrainer layout.py 原生支持绝对路径，彻底免除跨盘拷贝 15~25GB）
+    target_transformer = Path(weights_info["transformer"]).resolve()
+    target_text = Path(weights_info["text_encoder"]).resolve()
+    target_vae = Path(weights_info["vae"]).resolve()
+    if target_transformer.parent.name.lower() in ("diffusion_models", "unet"):
+        weights_root_ref = target_transformer.parent.parent
+    else:
+        weights_root_ref = target_transformer.parent
+    print(f" [Zero-Copy Mount] Using existing model paths directly without copying across drives.")
 
     # 3. 准备 Kohya 结构化数据集并注入自定义触发词（支持单图集与多子集独立配比）
     workspace_data_root = workspace_dir / "dataset"
@@ -2082,11 +2114,23 @@ def main():
         stage_trn = workspace_dir / "_trainer_clone_stage"
         shutil.rmtree(stage_trn, ignore_errors=True)
         cloned = False
-        for clone_cmd in [
+        sys_proxy = ""
+        try:
+            from core.kaggle_bridge import detect_system_proxy_url
+
+            sys_proxy = detect_system_proxy_url()
+        except Exception:
+            sys_proxy = ""
+        clone_cmds = [
             ["git", "clone", "--depth", "1", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_trn)],
-            ["git", "-c", "http.proxy=http://127.0.0.1:7890", "clone", "--depth", "1", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_trn)],
-            ["git", "clone", "--depth", "1", "https://ghfast.top/https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_trn)],
-        ]:
+        ]
+        if sys_proxy:
+            clone_cmds.insert(0, [
+                "git", "-c", f"http.proxy={sys_proxy}", "-c", f"https.proxy={sys_proxy}",
+                "clone", "--depth", "1", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_trn),
+            ])
+        clone_cmds.append(["git", "clone", "--depth", "1", "https://ghfast.top/https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_trn)])
+        for clone_cmd in clone_cmds:
             shutil.rmtree(stage_trn, ignore_errors=True)
             res = subprocess.run(clone_cmd, creationflags=_NO_WINDOW)
             if res.returncode == 0 and (stage_trn / "pyproject.toml").is_file() and (stage_trn / "src" / "kohakumoss").is_dir():
@@ -2098,7 +2142,7 @@ def main():
         shutil.move(str(stage_trn), str(trainer_dir))
 
     apply_compatibility_patches(trainer_dir)
-    _ensure_local_trainer_deps(trainer_dir)
+    _ensure_local_trainer_deps(trainer_dir, project_root)
 
     # 5. 生成本地训练与离线缓存专属配置文件 (名称与 lora_name 强对齐)
     print_banner(f"Generating Local Configurations for '{args.lora_name}'")
@@ -2106,8 +2150,11 @@ def main():
     user_cfg_dir.mkdir(parents=True, exist_ok=True)
 
     sanitized_data_root = sanitize_path(workspace_data_root)
-    sanitized_weights_dir = sanitize_path(models_stage_dir)
+    sanitized_weights_dir = sanitize_path(weights_root_ref)
     transformer_filename = target_transformer.name
+    transformer_abs_path = sanitize_path(target_transformer)
+    text_encoder_abs_path = sanitize_path(target_text)
+    vae_abs_path = sanitize_path(target_vae)
 
     # 动态检测当前硬件 VRAM，精准匹配显存优化层（兜底保守按 8.0 GB）
     vram_gb = 8.0
@@ -2137,6 +2184,12 @@ def main():
     else:
         effective_preset = selected_preset
         auto_note = f"(Manually specified: '{effective_preset}')"
+
+    if total_ram_gb <= 16.5 and effective_preset in ("6g", "8g", "12g"):
+        print(
+            f" [Host RAM Warning] System RAM={total_ram_gb:.1f} GB with CPU/host offloading ({effective_preset}). "
+            "Close heavy background apps or ensure Windows pagefile is enabled to prevent out-of-memory errors."
+        )
 
     if effective_preset == "6g":
         # 针对 6G 消费级显卡，应用官方极限 4.4G 压制配方：两层流式环形缓冲 + 激活与梯度全面卸载 + CPU 优化器
@@ -2529,7 +2582,9 @@ use_config("{args.lora_name}_local_data.py")
 VARIANT = "{model_variant}"
 RUN_NAME = "{args.lora_name}"
 SEED = {seed_val}
-TRANSFORMER = "{transformer_filename}"
+TRANSFORMER = "{transformer_abs_path}"
+TEXT_ENCODER = "{text_encoder_abs_path}"
+VAE = "{vae_abs_path}"
 {base_prec_str}
 {memory_profile_str}
 {resume_cfg_str}
@@ -2579,28 +2634,50 @@ SAVE_FUSED_QKV = False
     print(f" [OK] Generated Data Config:  {data_cfg_file}")
     print(f" [OK] Generated Train Config: {train_cfg_file}")
 
-    # 定位 kogine 可执行命令绝对路径，防御环境变量未刷新导致的 WinError 2
-    kogine_cmd = "kogine"
-    py_scripts_kogine = Path(sys.executable).parent / "Scripts" / "kogine.exe"
-    if py_scripts_kogine.exists():
-        kogine_cmd = str(py_scripts_kogine)
+    # 兼容定位 kogine 入口（venv/Scripts、portable/Scripts、overlay_site 模块直调均不触发 WinError 2）
+    def _build_kogine_cmd(*k_args: str) -> list:
+        py_p = Path(sys.executable)
+        for cand in (
+            py_p.parent / "kogine.exe",
+            py_p.parent / "Scripts" / "kogine.exe",
+            project_root / "runtime" / "overlay_site" / "bin" / "kogine.exe",
+        ):
+            if cand.is_file():
+                return [str(cand), *k_args]
+        which_k = shutil.which("kogine")
+        if which_k and Path(which_k).is_file():
+            return [which_k, *k_args]
+        shim = (
+            "import importlib.metadata as m, sys; "
+            "eps = [e for e in m.entry_points(group='console_scripts') if e.name == 'kogine']; "
+            "fn = eps[0].load() if eps else __import__('kohakuengine.cli', fromlist=['main']).main; "
+            "sys.argv = ['kogine', *sys.argv[1:]]; "
+            "sys.exit(fn())"
+        )
+        return [sys.executable, "-c", shim, *k_args]
 
     sub_env = os.environ.copy()
     sub_env.setdefault("HF_HUB_OFFLINE", "1")
     sub_env.setdefault("TRANSFORMERS_OFFLINE", "1")
+    try:
+        from core.env_manager import build_runtime_pythonpath
+
+        sub_env["PYTHONPATH"] = build_runtime_pythonpath(trainer_dir, project_root, sub_env.get("PYTHONPATH", ""))
+    except Exception:
+        sub_env["PYTHONPATH"] = os.pathsep.join([str((trainer_dir / "src").resolve()), sub_env.get("PYTHONPATH", "")]).strip(os.pathsep)
 
     # 6. 执行离线双特征提取 (双离线缓存，禁止云端外联尝试)
     print_banner(f"Step 1/2: Extracting Text Embeddings (Device: {args.text_device.upper()})")
-    subprocess.run([
-        kogine_cmd, "run", "scripts/data/cache_text.py",
-        "--config", f"configs/user/{args.lora_name}_local_data.py"
-    ], cwd=str(trainer_dir), env=sub_env, creationflags=_NO_WINDOW, check=True)
+    subprocess.run(
+        _build_kogine_cmd("run", "scripts/data/cache_text.py", "--config", f"configs/user/{args.lora_name}_local_data.py"),
+        cwd=str(trainer_dir), env=sub_env, creationflags=_NO_WINDOW, check=True,
+    )
 
     print_banner(f"Step 2/2: Extracting Image Latents (Device: {args.vae_device.upper()})")
-    subprocess.run([
-        kogine_cmd, "run", "scripts/data/cache_latents.py",
-        "--config", f"configs/user/{args.lora_name}_local_data.py"
-    ], cwd=str(trainer_dir), env=sub_env, creationflags=_NO_WINDOW, check=True)
+    subprocess.run(
+        _build_kogine_cmd("run", "scripts/data/cache_latents.py", "--config", f"configs/user/{args.lora_name}_local_data.py"),
+        cwd=str(trainer_dir), env=sub_env, creationflags=_NO_WINDOW, check=True,
+    )
 
     # 7. 物理级清洗配置文件中的临时离线编码器旋钮（按行整段清洗以兼容 cuda-ring 嵌套字典）
     print_banner("Sanitizing Configuration Knobs for moss.py Validation")
@@ -2643,10 +2720,10 @@ SAVE_FUSED_QKV = False
     # 8.5 启动主训练循环
     print_banner(f"Starting Local LoRA Training: '{args.lora_name}' (Mode: {train_mode.upper()}, Target Steps: {effective_steps})")
     start_time = time.time()
-    train_cmd = [
-        kogine_cmd, "run", "scripts/train/moss.py",
-        "--config", f"configs/user/{args.lora_name}_local.py"
-    ]
+    train_cmd = _build_kogine_cmd(
+        "run", "scripts/train/moss.py",
+        "--config", f"configs/user/{args.lora_name}_local.py",
+    )
     print(f"Executing: {' '.join(train_cmd)}")
     try:
         subprocess.run(train_cmd, cwd=str(trainer_dir), env=sub_env, creationflags=_NO_WINDOW, check=True)

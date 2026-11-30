@@ -52,6 +52,9 @@ MACHINE_ENV_KEYS = (
     "r2_account_id",
     "r2_bucket",
     "r2_access_key_id",
+    "train_python",
+    "gpu_device",
+    "skipped_update_version",
 )
 
 PORTABLE_STRIP_KEYS = frozenset(MACHINE_ENV_KEYS) | {

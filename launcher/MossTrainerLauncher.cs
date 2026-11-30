@@ -10,8 +10,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("OpenMOSS MOSS-Image LoRA Trainer Launcher")]
 [assembly: AssemblyDescription("Zero-console native Windows launcher for OpenMOSS MOSS-Image LoRA Trainer")]
 [assembly: AssemblyProduct("OpenMOSS MOSS-Image LoRA Trainer")]
-[assembly: AssemblyVersion("1.9.1.0")]
-[assembly: AssemblyFileVersion("1.9.1.0")]
+[assembly: AssemblyVersion("1.10.0.0")]
+[assembly: AssemblyFileVersion("1.10.0.0")]
 
 static class MossTrainerLauncher
 {
@@ -22,7 +22,8 @@ static class MossTrainerLauncher
         {
             string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             string guiScript = Path.Combine(rootDir, "gui_local.py");
-            string fallbackLauncher = Path.Combine(rootDir, "scripts", "silent_launcher.pyw");
+            string installBat = Path.Combine(rootDir, "install_windows.bat");
+            string installPs1 = Path.Combine(rootDir, "scripts", "install.ps1");
 
             if (!File.Exists(guiScript))
             {
@@ -35,36 +36,47 @@ static class MossTrainerLauncher
                 return;
             }
 
-            // 1. 极速直达通道：直接定位高优先级 PyTorch 环境（venv / COMFYUI_PYTHON / local_config.json / 常见便携路径）
-            //    命中后一步直接启动 gui_local.py，免去二次拉起 Python 进程的开销。
-            string directPy = ResolveDirectPyTorchPython(rootDir);
-            if (!string.IsNullOrEmpty(directPy))
+            // 1. 优先定位自带 Tkinter + PyTorch CUDA 的完整独立环境（如 ./venv 或完整便携环境）
+            string guiPy = ResolveGuiPython(rootDir);
+            if (!string.IsNullOrEmpty(guiPy))
             {
-                LaunchProcess(directPy, guiScript, rootDir);
+                LaunchGuiWithCheck(guiPy, guiScript, rootDir);
                 return;
             }
 
-            // 2. 全盘深度探测兜底：使用系统任意可用 pythonw.exe / python.exe 拉起 scripts/silent_launcher.pyw，
-            //    自动复用 train_local.py 的全盘宽域 ComfyUI 扫描能力。
-            string sysPy = ResolveSystemPython();
-            if (!string.IsNullOrEmpty(sysPy) && File.Exists(fallbackLauncher))
-            {
-                LaunchProcess(sysPy, fallbackLauncher, rootDir);
-                return;
-            }
-
-            if (!string.IsNullOrEmpty(sysPy))
-            {
-                LaunchProcess(sysPy, guiScript, rootDir);
-                return;
-            }
-
-            MessageBox.Show(
-                "未检测到可用的 Python 运行环境。\n\n解决方案：\n1. 双击根目录 install_windows.bat 自动部署虚拟环境；\n2. 或安装 Python 3.10+ 并勾选 Add to PATH；\n3. 或设置环境变量 COMFYUI_PYTHON 指向您的 ComfyUI python.exe。",
+            // 2. 纯净新机或仅含无 Tk 整合包：引导一键自动包内安装独立 Python + 匹配驱动环境
+            DialogResult choice = MessageBox.Show(
+                "未检测到带有图形界面库 (Tkinter) 的 Python 环境。\n" +
+                "（注：ComfyUI portable 自带的 python_embeded 通常精简掉了 tkinter，仅用于后端训练，不能直接拉起图形界面。）\n\n" +
+                "是否立即启动一键包内自动配置程序？\n" +
+                "• 如检测到已有 ComfyUI 整合包，支持零重复复用；\n" +
+                "• 如为纯净新电脑，将自动往包内拉取独立 Python 3.12 与匹配环境。",
                 "OpenMOSS MOSS-Image LoRA 训练器",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question
             );
+            if (choice == DialogResult.Yes)
+            {
+                if (File.Exists(installBat))
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = installBat,
+                        WorkingDirectory = rootDir,
+                        UseShellExecute = true
+                    });
+                }
+                else if (File.Exists(installPs1))
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "powershell.exe",
+                        Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + installPs1 + "\"",
+                        WorkingDirectory = rootDir,
+                        UseShellExecute = true
+                    });
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -77,8 +89,15 @@ static class MossTrainerLauncher
         }
     }
 
-    static void LaunchProcess(string pythonExe, string scriptPath, string rootDir)
+    static void LaunchGuiWithCheck(string pythonExe, string scriptPath, string rootDir)
     {
+        string errLogPath = Path.Combine(rootDir, "workspace", "_launcher_last_error.txt");
+        try
+        {
+            if (File.Exists(errLogPath)) File.Delete(errLogPath);
+        }
+        catch { }
+
         var psi = new ProcessStartInfo
         {
             FileName = pythonExe,
@@ -92,8 +111,29 @@ static class MossTrainerLauncher
         string scriptsDir = Path.Combine(pyDir, "Scripts");
         string existingPath = Environment.GetEnvironmentVariable("PATH") ?? "";
         psi.EnvironmentVariables["PATH"] = scriptsDir + ";" + pyDir + ";" + existingPath;
+        psi.EnvironmentVariables["MOSS_STARTUP_ERROR_LOG"] = errLogPath;
 
-        Process.Start(psi);
+        Process proc = Process.Start(psi);
+        if (proc != null && proc.WaitForExit(1400))
+        {
+            if (proc.ExitCode != 0)
+            {
+                string detail = "";
+                try
+                {
+                    if (File.Exists(errLogPath)) detail = File.ReadAllText(errLogPath, System.Text.Encoding.UTF8);
+                }
+                catch { }
+                MessageBox.Show(
+                    "图形控制台启动失败（退出码 " + proc.ExitCode + "）。\n" +
+                    "所用解释器：" + pythonExe + "\n\n" +
+                    (string.IsNullOrWhiteSpace(detail) ? "请尝试双击 install_windows.bat 修复包内环境。" : detail),
+                    "OpenMOSS MOSS-Image LoRA 训练器",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+            }
+        }
     }
 
     static string PreferPythonw(string pyPath)
@@ -101,16 +141,51 @@ static class MossTrainerLauncher
         if (string.IsNullOrWhiteSpace(pyPath)) return null;
         try
         {
+            if (!File.Exists(pyPath)) return null;
             string dir = Path.GetDirectoryName(pyPath);
             if (!string.IsNullOrEmpty(dir))
             {
                 string pyw = Path.Combine(dir, "pythonw.exe");
                 if (File.Exists(pyw)) return pyw;
             }
-            if (File.Exists(pyPath)) return pyPath;
+            return pyPath;
         }
         catch { }
         return null;
+    }
+
+    static bool HasTkinter(string pythonExe)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(pythonExe);
+            if (string.IsNullOrEmpty(dir)) return false;
+            if (File.Exists(Path.Combine(dir, "DLLs", "_tkinter.pyd")) || File.Exists(Path.Combine(dir, "_tkinter.pyd")))
+                return true;
+
+            string parent = Path.GetDirectoryName(dir);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                if (File.Exists(Path.Combine(parent, "DLLs", "_tkinter.pyd")))
+                    return true;
+                string cfg = Path.Combine(parent, "pyvenv.cfg");
+                if (File.Exists(cfg))
+                {
+                    foreach (string line in File.ReadAllLines(cfg))
+                    {
+                        Match m = Regex.Match(line, @"^\s*home\s*=\s*(.+)$", RegexOptions.IgnoreCase);
+                        if (m.Success)
+                        {
+                            string baseHome = m.Groups[1].Value.Trim().Trim('"');
+                            if (File.Exists(Path.Combine(baseHome, "DLLs", "_tkinter.pyd")) || File.Exists(Path.Combine(baseHome, "_tkinter.pyd")))
+                                return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     static bool HasTorchPackage(string pythonExe)
@@ -120,32 +195,65 @@ static class MossTrainerLauncher
             string dir = Path.GetDirectoryName(pythonExe);
             if (string.IsNullOrEmpty(dir)) return false;
             if (Directory.Exists(Path.Combine(dir, "Lib", "site-packages", "torch"))) return true;
-            // venv 情况下 pythonw.exe 位于 venv\Scripts\，site-packages 位于 venv\Lib\site-packages
             string parent = Path.GetDirectoryName(dir);
             if (!string.IsNullOrEmpty(parent) && Directory.Exists(Path.Combine(parent, "Lib", "site-packages", "torch")))
-            {
                 return true;
-            }
         }
         catch { }
         return false;
     }
 
-    static string ResolveDirectPyTorchPython(string rootDir)
+    static string[] GetAllAvailableDrives()
     {
-        // (1) 项目独立虚拟环境 venv
-        string venvPy = PreferPythonw(Path.Combine(rootDir, "venv", "Scripts", "python.exe"));
-        if (!string.IsNullOrEmpty(venvPy)) return venvPy;
+        var drives = new List<string>();
+        try
+        {
+            foreach (DriveInfo d in DriveInfo.GetDrives())
+            {
+                if (d.IsReady && (d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable || d.DriveType == DriveType.Network))
+                {
+                    drives.Add(d.RootDirectory.FullName.TrimEnd('\\'));
+                }
+            }
+        }
+        catch { }
+        if (drives.Count == 0)
+        {
+            drives.AddRange(new[] { "C:", "D:", "E:", "F:" });
+        }
+        return drives.ToArray();
+    }
 
-        // (2) 显式环境变量 COMFYUI_PYTHON
+    static string ResolveGuiPython(string rootDir)
+    {
+        // 1. 项目包内 ./venv 或 runtime（必须具备 Tkinter）
+        foreach (string rel in new[] { @"venv\Scripts\python.exe", @".venv\Scripts\python.exe", @"runtime\venv\Scripts\python.exe" })
+        {
+            string cand = PreferPythonw(Path.Combine(rootDir, rel));
+            if (!string.IsNullOrEmpty(cand) && HasTkinter(cand) && HasTorchPackage(cand)) return cand;
+        }
+        string rtPy = Path.Combine(rootDir, "runtime", "python");
+        if (Directory.Exists(rtPy))
+        {
+            try
+            {
+                foreach (string py in Directory.GetFiles(rtPy, "python.exe", SearchOption.AllDirectories))
+                {
+                    string cand = PreferPythonw(py);
+                    if (!string.IsNullOrEmpty(cand) && HasTkinter(cand)) return cand;
+                }
+            }
+            catch { }
+        }
+
+        // 2. 完整自带 Tk + Torch 的便携环境（例如秋叶等完整 venv / local_config）
         string envPy = Environment.GetEnvironmentVariable("COMFYUI_PYTHON");
         if (!string.IsNullOrWhiteSpace(envPy))
         {
-            string resolved = PreferPythonw(envPy.Trim().Trim('"'));
-            if (!string.IsNullOrEmpty(resolved)) return resolved;
+            string cand = PreferPythonw(envPy.Trim().Trim('"'));
+            if (!string.IsNullOrEmpty(cand) && HasTkinter(cand)) return cand;
         }
 
-        // (3) 从本地 local_config.json 读取上次记住的 comfy_models_dir 并推导同级 ComfyUI Python
         string savedModelsDir = ReadJsonStringField(Path.Combine(rootDir, "local_config.json"), "comfy_models_dir");
         if (!string.IsNullOrWhiteSpace(savedModelsDir) && Directory.Exists(savedModelsDir))
         {
@@ -160,51 +268,39 @@ static class MossTrainerLauncher
                 }
             }
             catch { }
-
-            string[] relCandidates = new[]
-            {
-                Path.Combine("python", "python.exe"),
-                Path.Combine("python_embeded", "python.exe"),
-                Path.Combine("python_embedded", "python.exe"),
-                Path.Combine("venv", "Scripts", "python.exe")
-            };
-
             foreach (string baseDir in probeRoots)
             {
-                foreach (string rel in relCandidates)
+                foreach (string rel in new[] { @"python\python.exe", @"python_embeded\python.exe", @"venv\Scripts\python.exe" })
                 {
                     string cand = PreferPythonw(Path.Combine(baseDir, rel));
-                    if (!string.IsNullOrEmpty(cand) && HasTorchPackage(cand))
-                    {
-                        return cand;
-                    }
+                    if (!string.IsNullOrEmpty(cand) && HasTkinter(cand) && HasTorchPackage(cand)) return cand;
                 }
             }
         }
 
-        // (4) 常见盘符便携版快速直达
-        foreach (string drv in new[] { "C:", "D:", "E:", "F:", "G:" })
+        // 3. 项目包内 venv（无 Torch 的纯云端轻量化 venv 也可用）
+        string lightVenv = PreferPythonw(Path.Combine(rootDir, "venv", "Scripts", "python.exe"));
+        if (!string.IsNullOrEmpty(lightVenv) && HasTkinter(lightVenv)) return lightVenv;
+
+        // 4. 全盘便携整合包带 Tk 的环境
+        foreach (string drv in GetAllAvailableDrives())
         {
-            foreach (string rel in new[]
-            {
-                @"ComfyUI_windows_portable\python_embeded\python.exe",
-                @"ComfyUI\python\python.exe"
-            })
+            foreach (string rel in new[] { @"ComfyUI_windows_portable\python_embeded\python.exe", @"ComfyUI\python\python.exe" })
             {
                 string cand = PreferPythonw(drv + "\\" + rel);
-                if (!string.IsNullOrEmpty(cand) && HasTorchPackage(cand))
-                {
-                    return cand;
-                }
+                if (!string.IsNullOrEmpty(cand) && HasTkinter(cand) && HasTorchPackage(cand)) return cand;
             }
         }
+
+        // 5. 系统 PATH 与注册表安装的标准 64 位 Python（必然自带完整 Tkinter）
+        string sysPy = ResolveSystemPython();
+        if (!string.IsNullOrEmpty(sysPy) && HasTkinter(sysPy)) return sysPy;
 
         return null;
     }
 
     static string ResolveSystemPython()
     {
-        // (1) PATH 环境变量检索
         string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach (string exeName in new[] { "pythonw.exe", "python.exe" })
         {
@@ -214,16 +310,15 @@ static class MossTrainerLauncher
                 try
                 {
                     string cleanDir = dir.Trim().Trim('"');
-                    // 跳过 Microsoft Store 的零字节空壳占位符
                     if (cleanDir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                     string full = Path.Combine(cleanDir, exeName);
-                    if (File.Exists(full)) return PreferPythonw(full);
+                    string resolved = PreferPythonw(full);
+                    if (!string.IsNullOrEmpty(resolved) && HasTkinter(resolved)) return resolved;
                 }
                 catch { }
             }
         }
 
-        // (2) Windows 注册表 PythonCore 安装路径回退
         RegistryKey[] roots = new[] { Registry.CurrentUser, Registry.LocalMachine };
         foreach (RegistryKey hive in roots)
         {
@@ -242,13 +337,13 @@ static class MossTrainerLauncher
                             if (ip == null) continue;
                             string exePath = ip.GetValue("ExecutablePath") as string;
                             string resolved = PreferPythonw(exePath);
-                            if (!string.IsNullOrEmpty(resolved)) return resolved;
+                            if (!string.IsNullOrEmpty(resolved) && HasTkinter(resolved)) return resolved;
 
                             string installDir = ip.GetValue("") as string;
                             if (!string.IsNullOrEmpty(installDir))
                             {
                                 resolved = PreferPythonw(Path.Combine(installDir, "python.exe"));
-                                if (!string.IsNullOrEmpty(resolved)) return resolved;
+                                if (!string.IsNullOrEmpty(resolved) && HasTkinter(resolved)) return resolved;
                             }
                         }
                     }

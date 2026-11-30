@@ -12,6 +12,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.0] - 2026-11-30
+
+### Added
+- **跨 PC 零污染运行环境检索、隔离复用与纯净机包内自举（[`core/env_manager.py`](core/env_manager.py) / [`scripts/install.ps1`](scripts/install.ps1) / [`install_windows.bat`](install_windows.bat)）**：
+  - 拆分解耦 **GUI 解释器** 与 **GPU 训练解释器 (`train_python`)**；新增 `discover_python_candidates()` 与 `probe_python_runtime()`，动态枚举 `A~Z` 全部盘符与 ComfyUI Portable / 秋叶 ComfyUI-aki / StabilityMatrix / Conda 等环境，校验 64 位、Tkinter、CUDA/XPU 与包完整度；
+  - 新增零污染复用层 `runtime/overlay_site` 与 `build_runtime_pythonpath()`，复用他人整合包时绝不修改其宿主 `site-packages`；无系统 Python 的纯净新机自动拉取独立 `uv.exe` 与带完整 Tkinter 的 Python 3.12，按 `nvidia-smi` 自动匹配 `cu130` / `cu128` (RTX 50 `sm120`) / `cu126` 或 Intel Arc `xpu`，无独显轻薄本支持免装 3GB PyTorch 的“纯云端轻量模式”。
+- **Hugging Face / 国内镜像断点续传拉取缺失底模与共享库解析（[`core/model_downloader.py`](core/model_downloader.py) / [`ui/tab_models.py`](ui/tab_models.py)）**：
+  - 新增 `parse_comfy_extra_model_paths()`（无第三方 YAML 依赖解析 ComfyUI `extra_model_paths.yaml` 共享库）与 `HF_HOME` 扫描；
+  - Tab 3 新增 **【⬇️ 拉取缺失底模】** 对话框，支持从 `huggingface.co` 或 `hf-mirror.com` 断点续传（`.part` HTTP `Range`）下载 `MOSS-Image-heal`、Qwen3.5-9B 与 FLUX.2 VAE 到 `./models/` 并自动回填路径。
+- **GUI 一键检索更新、用户确认热替换与 `kohakumoss-doctor` 硬件诊断面板（[`core/updater.py`](core/updater.py) / [`ui/app.py`](ui/app.py) / [`ui/tab_models.py`](ui/tab_models.py)）**：
+  - 顶部状态栏新增 **【🔄 检查更新】**（支持启动后台非阻塞检索、`ghfast.top` 镜像兜底、版本与变更日志确认弹窗、跳过此版本、忙态保护锁、SHA-256 校验、保护用户配置白名单、外部脚本热替换与失败自动回滚）；
+  - Tab 3 新增 **【🩺 硬件诊断 (Doctor)】** 与多卡 `GPU` 选择器，接入上游 `kohakumoss.cli.doctor` 检查 MSVC / Windows SDK / `nvcc` / 算子失败缓存，支持中文/空格路径 Triton/Inductor 缓存重定向与 `CUDA_DEVICE_ORDER=PCI_BUS_ID`。
+- **一键输出纯净自包含便携发布包（[`scripts/package_release.ps1`](scripts/package_release.ps1)）**：
+  - 自动编译 `MOSS_LoRA_Trainer.exe`，按纯净清单剔除开发机私有文件与大型权重，输出开箱即用 `MOSS_LoRA_Trainer_v1.10.0_Windows.zip` 与双条目 `SHA256SUMS.txt`。
+
+### Changed
+- **真·零拷贝跨盘挂载与依赖门槛对齐（[`train_local.py`](train_local.py) / [`requirements-local.txt`](requirements-local.txt)）**：
+  - 彻底废除旧版 `workspace/models/` `shutil.copyfile` 跨盘复制 15~25GB 底模逻辑，改为将选中底模绝对路径直传上游 `TRANSFORMER / TEXT_ENCODER / VAE`；
+  - [`requirements-local.txt`](requirements-local.txt) 对齐上游 `KohakuMossTrainer/pyproject.toml`（`torch>=2.13,<2.15`、`lycoris-lora>=4.1.3`、`kohakuvault>=1.1`、`diffusers>=0.38`、`transformers>=5.3` 等）。
+- **云端容器与 Kaggle 遥控双重对齐（[`train_moss.py`](train_moss.py) / [`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`notebooks/kaggle_moss_lora_training.ipynb`](notebooks/kaggle_moss_lora_training.ipynb)）**：
+  - `train_moss.py` 保留容器预装 PyTorch 并按版本门槛补齐训练依赖，新增 `--kohakumoss_ref` 支持锁死稳定 Commit SHA 与浅克隆加速；T4 (`sm75`) 增加可选非阻断 `tilelang` 探测；对 `sm < 70`（如 P100）给出醒目不兼容提示；[`core/kaggle_bridge.py`](core/kaggle_bridge.py) 同步修正 `venv` 下 `find_kaggle_cli()` 寻址，并支持从轻量 GUI/venv 桥接与一键补装 `huggingface_hub`。
+
+### Fixed
+- **修复 `python_embeded` 无 Tk 静默闪退、`torch` 补丁正则失效、伪底模误认与引擎更新冲突（[`launcher/MossTrainerLauncher.cs`](launcher/MossTrainerLauncher.cs) / [`scripts/silent_launcher.pyw`](scripts/silent_launcher.pyw) / [`train_local.py`](train_local.py) / [`core/updater.py`](core/updater.py)）**：
+  - 启动器强制校验 `_tkinter.pyd`（含 `pyvenv.cfg`）与 1400ms 子进程秒退 stderr 捕获（配合 [`gui_local.py`](gui_local.py) 错误落盘），找不到带 Tk 环境时一键引导包内安装；
+  - 修复双轨 `apply_compatibility_patches` 对新版 `"torch>=2.13,<2.15"` 匹配失败问题；`probe_local_models` 排除 `loras/` 等目录防误将 LoRA 认作 5B 底模；修复 `train_local.py` `kogine.exe` 在 `venv`/`overlay_site` 找不到入口的 `WinError 2`；将写死的 Clash 代理 `127.0.0.1:7890` 替换为动态 `detect_system_proxy_url()`；Tab 3 引擎同步改用 `git fetch + reset --hard` 解决补丁脏工作区导致的 `git pull --ff-only` 必败问题，并支持跨机失效 `data_dir` / `output_dir` 自动回退。
+
 ## [1.9.1] - 2026-11-29
 
 ### Added
@@ -370,7 +397,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.5...v1.9.0
 [1.8.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.8.4...v1.8.5

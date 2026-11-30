@@ -30,7 +30,7 @@ R2_CREDENTIALS_PATH = KAGGLE_CONFIG_DIR / "r2_credentials.json"
 KAGGLE_ACCELERATORS = [
     ("NvidiaTeslaT4", "🔥 双卡 T4 DDP (推荐)"),
     ("default_gpu", "⚡ 单卡默认 GPU"),
-    ("NvidiaTeslaP100", "🟦 兼容队列 (P100/替补)"),
+    ("NvidiaTeslaP100", "⚠️ P100 (sm60 旧架构，可能不兼容)"),
 ]
 
 
@@ -95,12 +95,15 @@ def find_kaggle_cli() -> dict:
         candidates.append(([which_kaggle], "系统 PATH"))
 
     scripts_name = "kaggle.exe" if os.name == "nt" else "kaggle"
+    candidates.append(([str(Path(sys.executable).parent / scripts_name)], "当前环境同目录"))
     local_scripts = Path(sys.executable).parent / "Scripts" / scripts_name
     candidates.append(([str(local_scripts)], "当前环境 Scripts"))
 
     for vdir in ("venv", ".venv"):
         v_exe = PROJECT_ROOT / vdir / "Scripts" / scripts_name
         candidates.append(([str(v_exe)], f"项目 {vdir}"))
+    overlay_bin = PROJECT_ROOT / "runtime" / "overlay_site" / "bin" / scripts_name
+    candidates.append(([str(overlay_bin)], "项目隔离 runtime"))
 
     if os.name == "nt":
         for root_env in ("LOCALAPPDATA", "APPDATA"):
@@ -1529,9 +1532,28 @@ def upload_external_dataset(
                 pass
 
 
+def install_hf_hub_package(on_log=None) -> tuple:
+    """零侵入 ComfyUI 地优先往系统独立 Python 或项目隔离层补装 huggingface_hub。"""
+    py_cmd = _resolve_pip_python_for_kaggle()
+    cmd = [*py_cmd, "-m", "pip", "install", "--user", "-U", "huggingface_hub>=0.23.0"]
+    if on_log:
+        on_log(f"[HF Hub] 正在自动补装 huggingface_hub：{' '.join(cmd)}\n")
+    try:
+        rc, out = _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log)
+        if rc == 0:
+            return True, "huggingface_hub 安装成功！"
+        return False, f"安装失败（退出码 {rc}）：{out[-200:]}"
+    except Exception as err:
+        return False, f"安装异常：{err}"
+
+
 def _resolve_hf_hub_python() -> str:
     """定位安装有 huggingface_hub 的 Python 解释器（用于当前精简宿主缺少该包时自动桥接上传）。"""
-    for cand in (resolve_cli_python(), sys.executable):
+    cands = [resolve_cli_python(), sys.executable]
+    venv_py = PROJECT_ROOT / "venv" / "Scripts" / "python.exe"
+    if venv_py.is_file():
+        cands.insert(0, str(venv_py))
+    for cand in cands:
         if cand and Path(cand).is_file():
             try:
                 chk = subprocess.run(
@@ -1558,7 +1580,14 @@ def _resolve_hf_hub_python() -> str:
             )
             found = (res.stdout or "").strip()
             if found and Path(found).is_file():
-                return found
+                chk2 = subprocess.run(
+                    [found, "-c", "import huggingface_hub"],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=NO_WINDOW,
+                )
+                if chk2.returncode == 0:
+                    return found
         except Exception:
             pass
     return ""

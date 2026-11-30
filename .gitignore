@@ -6,6 +6,7 @@ __pycache__/
 venv/
 .venv/
 env/
+runtime/
 
 # Model Weights & Data (Too large for Git)
 *.safetensors

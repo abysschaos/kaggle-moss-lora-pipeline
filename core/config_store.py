@@ -30,7 +30,7 @@ COMPUTE_TARGET_PROFILES = {
 }
 
 
-def load_app_version(fallback: str = "1.9.1") -> str:
+def load_app_version(fallback: str = "1.10.0") -> str:
     """读取项目根目录 VERSION 单一版本信源，缺失时安全回退。"""
     ver_file = PROJECT_ROOT / "VERSION"
     try:
@@ -57,8 +57,30 @@ def resolve_cli_python() -> str:
     return sys.executable
 
 
+def resolve_train_python(saved_train_py: str = "", saved_comfy_dir: str = "") -> str:
+    """解析独立于 GUI 的训练期 GPU Python（优先已保存配置 -> 包内 venv -> 已探测整合包 -> 当前 cli_python）。"""
+    saved = str(saved_train_py or "").strip()
+    if saved and Path(saved).is_file():
+        return str(Path(saved).resolve())
+    try:
+        from .env_manager import select_best_train_python
+
+        res = select_best_train_python(
+            saved_train_py="",
+            saved_comfy_dir=saved_comfy_dir,
+            trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
+            include_drive_scan=False,
+        )
+        sel = res.get("selected") or {}
+        if sel.get("usable_for_train") and sel.get("path"):
+            return str(sel["path"])
+    except Exception:
+        pass
+    return resolve_cli_python()
+
+
 def probe_gpu_quick() -> tuple:
-    """毫秒级探测 CUDA 显卡名称、显存与算力架构：优先 nvidia-smi 避免冷启动导入 PyTorch 耗时，失败时回退 torch，兜底保守按 8.0 GB。"""
+    """毫秒级探测 CUDA / Intel Arc XPU 显卡名称、显存与算力架构：优先 nvidia-smi 避免冷启动导入 PyTorch 耗时。"""
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         res = subprocess.run(
@@ -71,14 +93,15 @@ def probe_gpu_quick() -> tuple:
             creationflags=no_win,
         )
         if res.returncode == 0 and res.stdout.strip():
-            first_line = res.stdout.strip().splitlines()[0]
-            parts = [p.strip() for p in first_line.split(",")]
+            lines = res.stdout.strip().splitlines()
+            parts = [p.strip() for p in lines[0].split(",")]
             if len(parts) >= 3:
                 name = parts[0]
                 vram = float(parts[1]) / 1024.0
                 major = int(parts[2].split(".")[0])
                 bf16 = "支持原生 BF16" if major >= 8 else "仅 FP16"
-                return f"{name} ({vram:.1f} GB, {bf16})", float(vram)
+                multi_tag = f" | 共{len(lines)}卡" if len(lines) > 1 else ""
+                return f"{name} ({vram:.1f} GB, {bf16}{multi_tag})", float(vram)
     except Exception:
         pass
 
@@ -91,15 +114,28 @@ def probe_gpu_quick() -> tuple:
             vram = props.total_memory / (1024**3)
             bf16 = "支持原生 BF16" if int(props.major) >= 8 else "仅 FP16"
             return f"{name} ({vram:.1f} GB, {bf16})", float(vram)
-        return "仅 CPU (未检测到 CUDA)", 8.0
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            name = torch.xpu.get_device_name(0)
+            props = torch.xpu.get_device_properties(0)
+            vram = props.total_memory / (1024**3)
+            return f"{name} ({vram:.1f} GB, Intel XPU)", float(vram)
+        return "仅 CPU / 纯云端模式 (未检测到独显)", 8.0
     except Exception:
-        return "GPU 未识别 (保守按 8G)", 8.0
+        return "未挂载 CUDA / 纯云端遥控就绪", 8.0
 
 
 def discover_default_comfy_models(saved_dir: str = "") -> str:
-    """优先使用上次记忆的 ComfyUI 模型路径，缺失时自动宽域探测。"""
+    """优先使用上次记忆的 ComfyUI 模型路径，缺失时自动宽域探测（含 extra_model_paths.yaml）。"""
     if saved_dir and os.path.exists(saved_dir):
         return saved_dir
+    try:
+        from .env_manager import discover_ai_model_roots
+
+        roots = discover_ai_model_roots("", include_drive_scan=True)
+        if roots:
+            return str(roots[0])
+    except Exception:
+        pass
     try:
         import train_local
 

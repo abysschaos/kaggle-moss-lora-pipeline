@@ -158,10 +158,25 @@ def validate_training_params(raw: dict) -> tuple:
         return {}, f"请检查核心或进阶超参数是否填写了合法数字：\n{err}"
 
 
-def build_train_command(cleaned: dict, mode_code: str, subsets_manifest_path=None) -> list:
-    """根据清洗后的参数组装完整的 train_local.py CLI 启动命令。"""
+def build_train_command(
+    cleaned: dict,
+    mode_code: str,
+    subsets_manifest_path=None,
+    train_python: str = "",
+    gpu_device: str = "",
+) -> list:
+    """根据清洗后的参数组装完整的 train_local.py CLI 启动命令（支持独立 train_python 与多卡指定）。"""
+    py_exe = str(train_python or "").strip()
+    if py_exe and os.path.isfile(py_exe):
+        if Path(py_exe).name.lower() == "pythonw.exe":
+            cli_cand = Path(py_exe).with_name("python.exe")
+            if cli_cand.is_file():
+                py_exe = str(cli_cand)
+    else:
+        py_exe = resolve_cli_python()
+
     cmd = [
-        resolve_cli_python(), "-u", "train_local.py",
+        py_exe, "-u", "train_local.py",
         "--data_dir", str(cleaned["data_dir"]),
         "--comfy_models_dir", str(cleaned["comfy_models_dir"]),
         "--output_dir", str(cleaned["output_dir"]),
@@ -253,6 +268,9 @@ def build_train_command(cleaned: dict, mode_code: str, subsets_manifest_path=Non
         val = str(cleaned.get(key, "")).strip()
         if val:
             cmd.extend([flag, val])
+
+    if str(gpu_device or "").strip() and str(gpu_device).strip().lower() not in ("auto", "all"):
+        cmd.extend(["--gpu_device", str(gpu_device).strip()])
 
     if cleaned.get("copy_to_comfy_loras"):
         cmd.append("--copy_to_comfy_loras")

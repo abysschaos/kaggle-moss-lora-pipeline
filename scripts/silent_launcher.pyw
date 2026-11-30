@@ -1,11 +1,12 @@
 """
 OpenMOSS MOSS-Image 零黑框静默 GUI 启动引导器 (Windows 原生桌面体验)
-自动寻址本地 venv / local_config ComfyUI / 全盘便携包高性能 PyTorch 环境，
-严格校验目标 Python 已内置 torch 后，以 pythonw + CREATE_NO_WINDOW 无黑框启动 gui_local.py。
+支持“GUI 解释器”与“GPU 训练解释器”解耦：严选自带 tkinter 的解释器拉起 gui_local.py，
+绝不让精简版 python_embeded (无 tkinter) 导致双击静默闪退。
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,30 @@ def _prefer_pythonw(py_path: Path) -> Path:
     return pyw if pyw.is_file() else py_path
 
 
+def _has_tkinter(py_path: Path) -> bool:
+    """校验解释器（含 venv 的 pyvenv.cfg base home）是否真正包含 _tkinter.pyd。"""
+    if not py_path.is_file():
+        return False
+    py_dir = py_path.parent
+    if (py_dir / "DLLs" / "_tkinter.pyd").is_file() or (py_dir / "_tkinter.pyd").is_file():
+        return True
+    parent = py_dir.parent
+    if (parent / "DLLs" / "_tkinter.pyd").is_file():
+        return True
+    cfg = parent / "pyvenv.cfg"
+    if cfg.is_file():
+        try:
+            for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r"^\s*home\s*=\s*(.+)$", line, re.IGNORECASE)
+                if m:
+                    home = Path(m.group(1).strip().strip('"'))
+                    if (home / "DLLs" / "_tkinter.pyd").is_file() or (home / "_tkinter.pyd").is_file():
+                        return True
+        except Exception:
+            pass
+    return False
+
+
 def _has_torch(py_path: Path) -> bool:
     """零子进程快速检测解释器是否自带 torch（支持 portable python/ 与 venv/Scripts/）。"""
     if not py_path.is_file():
@@ -31,77 +56,64 @@ def _has_torch(py_path: Path) -> bool:
     )
 
 
-def _resolve_from_local_config() -> Path | None:
-    cfg_file = PROJECT_ROOT / "local_config.json"
-    if not cfg_file.is_file():
-        return None
+def resolve_best_python() -> Path:
+    """检索最佳训练期 PyTorch Python（供 scripts/detect_env.py 调用，不强制要求 tkinter）。"""
     try:
-        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-        saved_models = str(cfg.get("comfy_models_dir", "") or "").strip()
-        if not saved_models or not os.path.exists(saved_models):
-            return None
-        cur = Path(saved_models).resolve()
-        for _ in range(3):
-            for rel in (
-                "python/python.exe",
-                "python_embeded/python.exe",
-                "python_embedded/python.exe",
-                "venv/Scripts/python.exe",
-            ):
-                cand = cur / rel
-                if _has_torch(cand):
-                    return _prefer_pythonw(cand)
-            if cur.parent == cur:
-                break
-            cur = cur.parent
+        from core.env_manager import select_best_train_python
+
+        saved_py = ""
+        saved_models = ""
+        cfg_file = PROJECT_ROOT / "local_config.json"
+        if cfg_file.is_file():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            saved_py = str(cfg.get("train_python", "") or "").strip()
+            saved_models = str(cfg.get("comfy_models_dir", "") or "").strip()
+        res = select_best_train_python(
+            saved_train_py=saved_py,
+            saved_comfy_dir=saved_models,
+            trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
+            include_drive_scan=True,
+        )
+        sel = res.get("selected") or {}
+        if sel.get("usable_for_train") and sel.get("path"):
+            return _prefer_pythonw(Path(sel["path"]))
     except Exception:
         pass
-    return None
 
-
-def resolve_best_python() -> Path:
-    # 1. 项目独立虚拟环境 (venv)
     venv_py = PROJECT_ROOT / "venv" / "Scripts" / "python.exe"
     if _has_torch(venv_py):
         return _prefer_pythonw(venv_py)
+    return _prefer_pythonw(Path(sys.executable))
 
-    # 2. 用户自定义环境变量 COMFYUI_PYTHON
-    env_py = os.environ.get("COMFYUI_PYTHON", "").strip()
-    if env_py and _has_torch(Path(env_py)):
-        return _prefer_pythonw(Path(env_py))
 
-    # 3. 从 local_config.json 已知 ComfyUI 路径直接向上寻址（免全盘遍历）
-    cfg_py = _resolve_from_local_config()
-    if cfg_py is not None:
-        return cfg_py
+def resolve_best_gui_python() -> Path:
+    """严格选择具备完整 tkinter 的 Python 启动图形控制台，彻底规避无 Tk 整合包静默闪退。"""
+    for cand in (
+        PROJECT_ROOT / "venv" / "Scripts" / "python.exe",
+        PROJECT_ROOT / ".venv" / "Scripts" / "python.exe",
+        PROJECT_ROOT / "runtime" / "venv" / "Scripts" / "python.exe",
+    ):
+        if _has_tkinter(cand) and _has_torch(cand):
+            return _prefer_pythonw(cand)
 
-    # 4. 宽域自动探测 ComfyUI 便携版 / 整合包 Python
     try:
-        import train_local
+        from core.env_manager import discover_python_candidates
 
-        _, pythons = train_local.find_broad_comfy_paths()
-        for py in pythons:
-            if _has_torch(py):
-                return _prefer_pythonw(py)
+        for item in discover_python_candidates("", "", include_drive_scan=True):
+            p = Path(item["path"])
+            if _has_tkinter(p):
+                return _prefer_pythonw(p)
     except Exception:
         pass
 
-    # 5. 常见盘符快速回退扫描
-    for drv in ("C:", "D:", "E:", "F:", "G:"):
-        for rel in (
-            "ComfyUI_windows_portable/python_embeded/python.exe",
-            "ComfyUI/python/python.exe",
-        ):
-            cand = Path(f"{drv}/{rel}")
-            if _has_torch(cand):
-                return _prefer_pythonw(cand)
+    if _has_tkinter(PROJECT_ROOT / "venv" / "Scripts" / "python.exe"):
+        return _prefer_pythonw(PROJECT_ROOT / "venv" / "Scripts" / "python.exe")
 
-    # 6. 回退至当前解释器
     return _prefer_pythonw(Path(sys.executable))
 
 
 def main():
-    target_py = resolve_best_python()
+    target_py = resolve_best_gui_python()
     gui_script = PROJECT_ROOT / "gui_local.py"
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

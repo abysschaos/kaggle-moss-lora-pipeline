@@ -24,12 +24,17 @@ from tkinter import filedialog, messagebox, ttk
 from core import (
     ADVANCED_DEFAULTS,
     MACHINE_ENV_KEYS,
+    MODEL_CATALOG,
     NO_WINDOW,
     PRESETS,
     PROFILE_CATEGORIES,
     PROJECT_ROOT,
+    bootstrap_local_runtime,
     build_config_from_preset,
+    build_runtime_pythonpath,
     build_train_command,
+    check_app_update,
+    check_trainer_update,
     cleanup_workspace_staging,
     compute_exposure_summary,
     compute_profile_diff,
@@ -38,8 +43,11 @@ from core import (
     delete_kaggle_kernel,
     delete_task_profile,
     derive_interactive_kernel_slug,
+    detect_local_gpus,
     diagnose_kaggle_queue_blockers,
     discover_default_comfy_models,
+    download_and_verify_release_zip,
+    download_missing_models,
     duplicate_task_profile,
     export_manual_upload_bundle,
     export_task_profile_to_file,
@@ -49,9 +57,12 @@ from core import (
     find_kaggle_cli,
     force_kill_process_tree,
     format_profile_summary,
+    generate_apply_update_script,
     get_preset_by_id,
+    get_safe_ascii_cache_env,
     import_kaggle_json,
     import_task_profile_from_file,
+    install_hf_hub_package,
     install_kaggle_cli,
     is_trainer_ready,
     list_task_profiles,
@@ -61,6 +72,7 @@ from core import (
     normalize_hf_dataset_repo,
     open_in_explorer,
     probe_gpu_quick,
+    probe_python_runtime,
     pull_and_extract_kaggle_outputs,
     push_kaggle_kernel,
     read_kaggle_credentials,
@@ -73,6 +85,8 @@ from core import (
     resolve_effective_vram_label,
     resolve_max_tokens_budget,
     resolve_preset_for_target,
+    resolve_train_python,
+    run_kohakumoss_doctor,
     sanitize_external_dataset_url,
     sanitize_kaggle_slug,
     sanitize_profile_config,
@@ -80,12 +94,14 @@ from core import (
     save_local_config,
     save_r2_credentials,
     save_task_profile,
+    select_best_train_python,
     stage_dataset_bundle,
     stage_interactive_notebook_bundle,
     stage_kernel_bundle,
     test_kaggle_connection,
     toggle_pin_task_profile,
     touch_profile_loaded,
+    update_trainer_engine_clean,
     upload_dataset_to_cloudflare_r2,
     upload_dataset_to_hf_repo,
     upload_external_dataset,
@@ -184,9 +200,12 @@ class ModernLocalTrainerGUI:
         saved_cfg = load_local_config(self.config_file)
         self.active_profile_id = str(saved_cfg.get("active_profile_id", "") or "").strip()
 
-        # ==================== 全局状态与训练超参变量 ====================
+        # ==================== 全局状态与训练超参变量（含跨机失效路径自愈） ====================
         default_dataset_dir = str((PROJECT_ROOT / "dataset").resolve())
-        self.var_data_dir = tk.StringVar(value=saved_cfg.get("data_dir", default_dataset_dir))
+        saved_data_dir = str(saved_cfg.get("data_dir", "") or "").strip()
+        if not saved_data_dir or not os.path.exists(saved_data_dir):
+            saved_data_dir = default_dataset_dir
+        self.var_data_dir = tk.StringVar(value=saved_data_dir)
         self.var_multi_subset = tk.BooleanVar(value=bool(saved_cfg.get("multi_subset", False)))
 
         raw_subsets = saved_cfg.get("subsets", [])
@@ -207,9 +226,28 @@ class ModernLocalTrainerGUI:
         self.var_comfy_dir = tk.StringVar(
             value=saved_comfy_dir if (saved_comfy_dir and os.path.exists(saved_comfy_dir)) else ""
         )
-        self.var_output_dir = tk.StringVar(value=saved_cfg.get("output_dir", str((PROJECT_ROOT / "output").resolve())))
+        default_output_dir = str((PROJECT_ROOT / "output").resolve())
+        saved_out_dir = str(saved_cfg.get("output_dir", "") or "").strip()
+        if not saved_out_dir:
+            saved_out_dir = default_output_dir
+        else:
+            out_drive = Path(saved_out_dir).drive
+            if out_drive and not os.path.exists(out_drive + os.sep):
+                saved_out_dir = default_output_dir
+        self.var_output_dir = tk.StringVar(value=saved_out_dir)
         self.var_lora_name = tk.StringVar(value=saved_cfg.get("lora_name", "my_moss_lora"))
         self.var_trigger = tk.StringVar(value=saved_cfg.get("trigger_word", ""))
+
+        saved_tr_py = str(saved_cfg.get("train_python", "") or "").strip()
+        if saved_tr_py and not os.path.isfile(saved_tr_py):
+            saved_tr_py = ""
+        self.var_train_python = tk.StringVar(value=saved_tr_py)
+        self.var_train_env_stat = tk.StringVar(value="⏳ 正在检索可用训练 Python 与已有整合包环境...")
+        self.var_gpu_device = tk.StringVar(value=str(saved_cfg.get("gpu_device", "auto") or "auto").strip())
+        self._skipped_update_version = str(saved_cfg.get("skipped_update_version", "") or "").strip()
+        self._latest_update_info = None
+        self._latest_trainer_update_info = None
+        self._detected_gpus_cache = []
 
         self.var_transformer_path = tk.StringVar(value=saved_cfg.get("transformer_path", ""))
         self.var_text_encoder_path = tk.StringVar(value=saved_cfg.get("text_encoder_path", ""))
@@ -436,13 +474,20 @@ class ModernLocalTrainerGUI:
                     pass
 
     def _start_background_probes(self):
-        """后台异步执行毫秒级 GPU 探测、Kaggle CLI 自检与本地底模复检，彻底消除启动白屏卡顿。"""
+        """后台异步执行毫秒级 GPU 探测、Kaggle CLI 自检、跨机环境匹配、底模扫描与非阻塞更新检索。"""
         def _gpu_worker():
             gpu_info, vram_gb = probe_gpu_quick()
+            gpus = detect_local_gpus()
 
             def _apply_gpu():
                 self.detected_vram_gb = vram_gb
+                self._detected_gpus_cache = gpus
                 self.var_gpu_status.set(f"设备状态: {gpu_info}")
+                if hasattr(self, "cb_gpu_device"):
+                    gpu_opts = ["auto"] + [
+                        f"{g['index']}: {g['name']} ({g['total_gb']}GB)" for g in gpus
+                    ]
+                    self.cb_gpu_device["values"] = gpu_opts
                 if not getattr(self, "_has_saved_resolution", False) and float(vram_gb or 8.0) <= 10.0:
                     self.var_resolution.set("896")
                 self.on_dynamic_controls_changed()
@@ -450,11 +495,39 @@ class ModernLocalTrainerGUI:
 
             self._enqueue_ui(_apply_gpu)
 
+        def _env_worker():
+            res = select_best_train_python(
+                saved_train_py=self.var_train_python.get().strip(),
+                saved_comfy_dir=self.var_comfy_dir.get().strip(),
+                trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
+                include_drive_scan=not bool(self.var_train_python.get().strip()),
+            )
+            mode = res.get("mode", "cloud_only")
+            sel = res.get("selected") or {}
+
+            def _apply_env():
+                if sel.get("usable_for_train") and sel.get("path"):
+                    if not self.var_train_python.get().strip():
+                        self.var_train_python.set(sel["path"])
+                    self.var_train_env_stat.set(sel.get("label") or f"✅ 已锁定训练环境: {sel['path']}")
+                elif mode == "cloud_only":
+                    self.var_train_env_stat.set(
+                        "☁️ 纯云端轻量模式：未检测到本地炼丹显卡（免装 3GB PyTorch，可直接使用 Kaggle / HF 云端炼丹）"
+                    )
+                else:
+                    self.var_train_env_stat.set(
+                        "⚠️ 本机已有显卡但尚未配齐训练 PyTorch 环境，请点击上方【⚡ 包内配置/补齐】或【🔍 扫描环境】。"
+                    )
+
+            self._enqueue_ui(_apply_env)
+
         threading.Thread(target=_gpu_worker, daemon=True).start()
+        threading.Thread(target=_env_worker, daemon=True).start()
         self.refresh_kaggle_env_status()
         self.auto_scan_models(silent=True)
+        self.root.after(2800, lambda: self.check_for_updates(silent=True))
 
-    # ==================== 主界面与 5-Tab 架构搭建 ====================
+    # ==================== 主界面与 6-Tab 架构搭建 ====================
     def build_ui(self):
         # 1. 顶部全局状态栏
         header_frame = tk.Frame(self.root, bg=self.card_bg, height=52)
@@ -468,13 +541,26 @@ class ModernLocalTrainerGUI:
             font=(self.font_family, 13, "bold"),
         ).pack(side=tk.LEFT, padx=14, pady=10)
 
+        self.btn_check_update = FlatButton(
+            header_frame,
+            text="🔄 检查更新",
+            bg=self.input_bg,
+            fg=self.text_sub,
+            font=(self.font_family, 8, "bold"),
+            padx=9,
+            pady=4,
+            command=lambda: self.check_for_updates(silent=False),
+        )
+        self.btn_check_update.pack(side=tk.RIGHT, padx=(0, 12), pady=10)
+        HoverTooltip(self.btn_check_update, "一键检索主程序与 KohakuMossTrainer 引擎最新版本，并由您确认后安全热更新（保留所有配置与模型）。")
+
         tk.Label(
             header_frame,
             textvariable=self.var_gpu_status,
             bg=self.card_bg,
             fg=self.accent_green,
             font=(self.font_family, 9, "bold"),
-        ).pack(side=tk.RIGHT, padx=14, pady=10)
+        ).pack(side=tk.RIGHT, padx=12, pady=10)
 
         # 2. 左右可拖拽分隔主面板
         self.main_paned = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, bg=self.bg_dark, sashwidth=6, sashrelief=tk.RAISED)
@@ -704,6 +790,9 @@ class ModernLocalTrainerGUI:
             "kaggle_max_run_min": self.var_kaggle_max_run_min.get().strip() or "540",
             "target_compute": self.var_target_compute.get().strip().lower() or "local",
             "manual_img_count": self.var_manual_img_count.get().strip(),
+            "train_python": self.var_train_python.get().strip(),
+            "gpu_device": self.var_gpu_device.get().strip() or "auto",
+            "skipped_update_version": getattr(self, "_skipped_update_version", ""),
         }
 
     def save_local_config(self):
@@ -1108,14 +1197,14 @@ class ModernLocalTrainerGUI:
                 shutil.copytree(src, dst, dirs_exist_ok=True)
 
     def download_or_clone_trainer(self):
-        """无损下载或同步 KohakuMossTrainer（先拉取到临时暂存区验真再切换，绝不误删现有完整引擎）。"""
+        """无损下载或同步 KohakuMossTrainer（解决补丁脏工作区 git pull 失败并走系统代理）。"""
         trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
         already_ready = is_trainer_ready(trainer_dir)
         if already_ready:
             proceed = messagebox.askyesno(
                 "引擎已就绪",
                 "检测到 KohakuMossTrainer 已完整安装！\n"
-                "是否尝试在线拉取最新更新？（全程无损更新，绝不会删除 runs/ 断点与 configs/user/ 配置）",
+                "是否拉取官方仓库最新提交并自动重打兼容补丁？（全程保留 runs/ 断点与 configs/user/ 配置）",
             )
             if not proceed:
                 return
@@ -1123,103 +1212,518 @@ class ModernLocalTrainerGUI:
         def _worker():
             self._enqueue_ui(lambda: self.var_trainer_status.set("⏳ 正在无损安装/同步 KohakuMossTrainer，请稍候..."))
             self._enqueue_ui(lambda: self.monitor.log("[引擎] 开始执行无损检查与 KohakuMossTrainer 同步...\n"))
-
-            # 若现有目录已就绪且具备 .git，仅执行安全快进更新，不删除现有目录
-            if is_trainer_ready(trainer_dir) and (trainer_dir / ".git").exists() and shutil.which("git"):
-                res = subprocess.run(
-                    ["git", "-C", str(trainer_dir), "pull", "--ff-only"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
-                )
-                if res.returncode == 0 and is_trainer_ready(trainer_dir):
-                    try:
-                        import train_local
-
-                        train_local.apply_compatibility_patches(trainer_dir)
-                    except Exception:
-                        pass
-                    self._enqueue_ui(self.check_trainer_status)
-                    self._enqueue_ui(lambda: self.monitor.log("[引擎] KohakuMossTrainer 已无损拉取更新并完成兼容修补。\n"))
-                    self._enqueue_ui(lambda: messagebox.showinfo("同步成功", "KohakuMossTrainer 已更新并完成兼容修补（现有数据完全保留）！"))
-                    return
-                self._enqueue_ui(self.check_trainer_status)
-                self._enqueue_ui(lambda: self.monitor.log("⚠️ [引擎] 在线 git pull 未成功，已完整保留本地现有引擎不做任何删除。\n"))
-                self._enqueue_ui(lambda: messagebox.showwarning("更新未完成", "在线拉取超时或存在本地修改，现有 KohakuMossTrainer 引擎已完整保留不受影响。"))
-                return
-
-            stage_dir = PROJECT_ROOT / "workspace" / "_trainer_stage"
-            backup_dir = PROJECT_ROOT / "workspace" / "_trainer_preserve"
-            self._force_rmtree(stage_dir)
-            stage_dir.parent.mkdir(parents=True, exist_ok=True)
-            staged_ok = False
-
-            if shutil.which("git"):
-                git_cmds = [
-                    ["git", "clone", "--depth", "1", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_dir)],
-                    ["git", "-c", "http.proxy=http://127.0.0.1:7890", "clone", "--depth", "1", "https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_dir)],
-                    ["git", "clone", "--depth", "1", "https://ghfast.top/https://github.com/KohakuBlueleaf/KohakuMossTrainer.git", str(stage_dir)],
-                ]
-                for gcmd in git_cmds:
-                    self._force_rmtree(stage_dir)
-                    res = subprocess.run(
-                        gcmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
-                    )
-                    if res.returncode == 0 and is_trainer_ready(stage_dir):
-                        staged_ok = True
-                        break
-
-            if not staged_ok:
-                zip_urls = [
-                    "https://github.com/KohakuBlueleaf/KohakuMossTrainer/archive/refs/heads/main.zip",
-                    "https://ghfast.top/https://github.com/KohakuBlueleaf/KohakuMossTrainer/archive/refs/heads/main.zip",
-                ]
-                tmp_zip = PROJECT_ROOT / "workspace" / "trainer_main.zip"
-                extract_tmp = PROJECT_ROOT / "workspace" / "_trainer_extract"
-                for zurl in zip_urls:
-                    try:
-                        self._force_rmtree(extract_tmp)
-                        self._force_rmtree(stage_dir)
-                        req = urllib.request.Request(zurl, headers={"User-Agent": "Mozilla/5.0"})
-                        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_zip, "wb") as out_f:
-                            out_f.write(resp.read())
-                        with zipfile.ZipFile(tmp_zip, "r") as zf:
-                            zf.extractall(extract_tmp)
-                        sub = extract_tmp / "KohakuMossTrainer-main"
-                        if sub.is_dir():
-                            shutil.move(str(sub), str(stage_dir))
-                        if is_trainer_ready(stage_dir):
-                            staged_ok = True
-                            break
-                    except Exception:
-                        pass
-                    finally:
-                        self._force_rmtree(extract_tmp)
-                        tmp_zip.unlink(missing_ok=True)
-
-            if staged_ok:
-                try:
-                    self._backup_trainer_user_data(trainer_dir, backup_dir)
-                    self._force_rmtree(trainer_dir)
-                    shutil.move(str(stage_dir), str(trainer_dir))
-                    self._restore_trainer_user_data(backup_dir, trainer_dir)
-                    self._force_rmtree(backup_dir)
-                    import train_local
-
-                    train_local.apply_compatibility_patches(trainer_dir)
-                except Exception as err:
-                    self._enqueue_ui(self.check_trainer_status)
-                    self._enqueue_ui(lambda e=err: self.monitor.log(f"❌ [引擎] 切换目录或修补异常: {e}\n"))
-                    self._enqueue_ui(lambda e=err: messagebox.showerror("安装异常", f"切换目录或写入补丁失败：{e}"))
-                    return
-                self._enqueue_ui(self.check_trainer_status)
-                self._enqueue_ui(lambda: self.monitor.log("[引擎] KohakuMossTrainer 无损安装/修复与兼容补丁已就绪！\n"))
-                self._enqueue_ui(lambda: messagebox.showinfo("同步成功", "KohakuMossTrainer 核心引擎已安装并完成兼容修补！"))
+            res = update_trainer_engine_clean(
+                trainer_dir,
+                PROJECT_ROOT,
+                on_log=lambda txt: self._enqueue_ui(lambda t=txt: self.monitor.log(t)),
+            )
+            self._enqueue_ui(self.check_trainer_status)
+            if res.get("ok"):
+                self._enqueue_ui(lambda: self.monitor.log("[引擎] KohakuMossTrainer 已同步并完成兼容修补！\n"))
+                self._enqueue_ui(lambda: messagebox.showinfo("同步成功", "KohakuMossTrainer 核心引擎已同步至最新提交并完成兼容修补！"))
             else:
-                self._force_rmtree(stage_dir)
-                self._enqueue_ui(self.check_trainer_status)
-                self._enqueue_ui(lambda: self.monitor.log("❌ [引擎] 全部通道下载均未成功，原有目录保持原样未删。\n"))
-                self._enqueue_ui(lambda: messagebox.showerror("同步失败", "GitHub 与镜像通道均超时，原有文件未作删除。请检查网络后重试。"))
+                err_msg = res.get("error") or "同步失败"
+                self._enqueue_ui(lambda e=err_msg: self.monitor.log(f"❌ [引擎] {e}\n"))
+                self._enqueue_ui(lambda e=err_msg: messagebox.showerror("同步失败", e))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ==================== 一键检索更新、缺失底模下载、跨机环境选择器与硬件诊断 ====================
+    def check_for_updates(self, silent: bool = False):
+        """检查主程序与 KohakuMossTrainer 引擎更新；silent=True 仅在发现未跳过新版时高亮按钮，绝不强打断用户。"""
+        if not silent:
+            self.btn_check_update.configure(text="⏳ 正在检测...")
+
+        def _worker():
+            app_info = check_app_update(APP_VERSION)
+            trn_info = check_trainer_update(PROJECT_ROOT / "KohakuMossTrainer")
+
+            def _apply():
+                self._latest_update_info = app_info
+                self._latest_trainer_update_info = trn_info
+                has_app = bool(app_info.get("ok") and app_info.get("has_update"))
+                has_trn = bool(trn_info.get("ok") and trn_info.get("has_update"))
+                rver = str(app_info.get("remote_version") or "")
+
+                if has_app:
+                    self.btn_check_update.configure(
+                        text=f"⬆️ 新版本 v{rver}",
+                        fg="#11111b",
+                        bg=self.accent_peach,
+                    )
+                elif has_trn:
+                    self.btn_check_update.configure(
+                        text="⬆️ 引擎可更新",
+                        fg="#11111b",
+                        bg=self.accent_yellow,
+                    )
+                else:
+                    self.btn_check_update.configure(
+                        text="🔄 检查更新",
+                        fg=self.text_sub,
+                        bg=self.input_bg,
+                    )
+
+                if silent:
+                    if has_app and rver == self._skipped_update_version:
+                        self.btn_check_update.configure(text="🔄 检查更新", fg=self.text_sub, bg=self.input_bg)
+                    return
+
+                if not app_info.get("ok") and not trn_info.get("ok"):
+                    messagebox.showwarning("检索失败", f"未能连接 GitHub 检查更新：\n{app_info.get('error') or trn_info.get('error')}")
+                    return
+
+                if not has_app and not has_trn:
+                    messagebox.showinfo(
+                        "已是最新版本",
+                        f"主程序当前版本：v{APP_VERSION}（已是最新）\n"
+                        f"KohakuMossTrainer 本地提交：{trn_info.get('local_sha', '未知')}",
+                    )
+                    return
+
+                self._open_update_confirm_dialog(app_info, trn_info)
+
+            self._enqueue_ui(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_update_confirm_dialog(self, app_info: dict, trn_info: dict):
+        """弹出更新确认窗：展示版本差异、变更日志与用户数据保护清单，由用户确认后才下载替换。"""
+        has_app = bool(app_info.get("ok") and app_info.get("has_update"))
+        has_trn = bool(trn_info.get("ok") and trn_info.get("has_update"))
+        rver = str(app_info.get("remote_version") or APP_VERSION)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("发现新版本 - 确认更新安装")
+        dlg.geometry("680x520")
+        dlg.configure(bg=self.bg_dark)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_windows_dark_titlebar(dlg)
+
+        wrap = tk.Frame(dlg, bg=self.bg_dark, padx=14, pady=12)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            wrap,
+            text="⬆️ 检测到可用更新，请核对变更内容后决定是否安装：",
+            bg=self.bg_dark,
+            fg=self.accent_blue,
+            font=(self.font_family, 11, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        opt_card = tk.Frame(wrap, bg=self.card_bg, padx=10, pady=8)
+        opt_card.pack(fill=tk.X, pady=(0, 8))
+
+        var_upd_app = tk.BooleanVar(value=has_app)
+        var_upd_trn = tk.BooleanVar(value=has_trn and not has_app)
+        ttk.Checkbutton(
+            opt_card,
+            text=f"更新主控台 (v{APP_VERSION} -> v{rver})" + ("" if has_app else " [当前已是最新]"),
+            variable=var_upd_app,
+            state=("normal" if has_app else "disabled"),
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            opt_card,
+            text=(
+                f"同步 KohakuMossTrainer 引擎 ({trn_info.get('local_sha', '?')} -> {trn_info.get('remote_sha', '?')})"
+                if trn_info.get("ok")
+                else "同步 KohakuMossTrainer 引擎"
+            ),
+            variable=var_upd_trn,
+        ).pack(anchor="w", pady=(4, 0))
+
+        tk.Label(
+            wrap,
+            text="🛡️ 安全承诺：更新绝不覆盖或删除 local_config.json、task_profiles/、models/、dataset/、output/、venv/、runtime/ 与 runs/ 断点。",
+            bg=self.bg_dark,
+            fg=self.accent_green,
+            font=(self.font_family, 8, "bold"),
+            anchor="w",
+            wraplength=640,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, pady=(0, 6))
+
+        txt_box = tk.Text(
+            wrap,
+            bg=self.card_bg,
+            fg=self.text_main,
+            font=(self.font_family, 9),
+            wrap=tk.WORD,
+            height=13,
+            relief=tk.FLAT,
+            padx=8,
+            pady=8,
+        )
+        txt_box.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        notes_preview = ""
+        if has_app:
+            notes_preview += f"=== 主程序 {app_info.get('title') or ('v' + rver)} ===\n{app_info.get('notes') or '详见发行页。'}\n\n"
+        if has_trn:
+            notes_preview += f"=== KohakuMossTrainer 最新提交 ({trn_info.get('remote_sha')}) ===\n{trn_info.get('commit_message', '')}\n"
+        txt_box.insert("1.0", notes_preview.strip() or "暂无更新说明。")
+        txt_box.configure(state=tk.DISABLED)
+
+        var_prog_stat = tk.StringVar(value="就绪：等待您的确认")
+        tk.Label(wrap, textvariable=var_prog_stat, bg=self.bg_dark, fg=self.accent_yellow, font=(self.font_family, 8), anchor="w").pack(fill=tk.X)
+        pb = ttk.Progressbar(wrap, mode="determinate", maximum=100)
+        pb.pack(fill=tk.X, pady=(2, 8))
+
+        btn_row = tk.Frame(wrap, bg=self.bg_dark)
+        btn_row.pack(fill=tk.X)
+        cancel_evt = threading.Event()
+
+        def _on_skip():
+            if has_app:
+                self._skipped_update_version = rver
+                self.save_local_config()
+                self.btn_check_update.configure(text="🔄 检查更新", fg=self.text_sub, bg=self.input_bg)
+            dlg.destroy()
+
+        def _on_confirm():
+            if self.is_training or self._cloud_busy:
+                messagebox.showwarning("任务运行中", "请先暂停或结束当前的本地训练与云端上传任务后再执行更新！", parent=dlg)
+                return
+            if not var_upd_app.get() and not var_upd_trn.get():
+                messagebox.showinfo("提示", "请至少勾选一项要更新的组件。", parent=dlg)
+                return
+
+            btn_confirm.configure(state=tk.DISABLED)
+
+            def _install_worker():
+                try:
+                    if var_upd_trn.get():
+                        self._enqueue_ui(lambda: var_prog_stat.set("⏳ 正在同步 KohakuMossTrainer 核心引擎..."))
+                        tres = update_trainer_engine_clean(
+                            PROJECT_ROOT / "KohakuMossTrainer",
+                            PROJECT_ROOT,
+                            on_log=lambda s: self._enqueue_ui(lambda t=s: self.monitor.log(t)),
+                        )
+                        if not tres.get("ok"):
+                            raise RuntimeError(tres.get("error") or "引擎同步失败")
+                        self._enqueue_ui(self.check_trainer_status)
+
+                    if var_upd_app.get():
+                        self._enqueue_ui(lambda: var_prog_stat.set(f"⏳ 正在下载并校验主程序 v{rver}..."))
+
+                        def _prog(got, tot, fname):
+                            pct = int(min(100, got * 100 / tot)) if tot > 0 else 0
+                            mb = got / (1024 ** 2)
+                            self._enqueue_ui(lambda p=pct, m=mb, fn=fname: (pb.configure(value=p), var_prog_stat.set(f"下载 {fn}: {m:.2f} MB ({p}%)")))
+
+                        unpacked = download_and_verify_release_zip(
+                            app_info,
+                            PROJECT_ROOT / "workspace" / "_update_stage",
+                            on_progress=_prog,
+                            on_log=lambda s: self._enqueue_ui(lambda t=s: self.monitor.log(t)),
+                            cancel_event=cancel_evt,
+                        )
+                        relaunch_cmd = [sys.executable, str((PROJECT_ROOT / "gui_local.py").resolve())]
+                        exe_path = PROJECT_ROOT / "MOSS_LoRA_Trainer.exe"
+                        if exe_path.is_file():
+                            relaunch_cmd = [str(exe_path.resolve())]
+                        ps_script = generate_apply_update_script(
+                            unpacked,
+                            PROJECT_ROOT,
+                            APP_VERSION,
+                            rver,
+                            os.getpid(),
+                            relaunch_cmd=relaunch_cmd,
+                        )
+
+                        def _trigger_restart():
+                            dlg.destroy()
+                            self.save_local_config()
+                            messagebox.showinfo(
+                                "准备切换新版并重启",
+                                f"新版 v{rver} 已验真就绪！点击确定后控制台将自动关闭、切换新版并重启。\n"
+                                "（如果您在 Tab 4 使用免 API 手动上传 .ipynb，建议重启后重新导出一次 Notebook 包。）",
+                            )
+                            subprocess.Popen(
+                                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(ps_script)],
+                                cwd=str(PROJECT_ROOT),
+                                creationflags=NO_WINDOW,
+                                close_fds=True,
+                            )
+                            self.on_closing()
+
+                        self._enqueue_ui(_trigger_restart)
+                        return
+
+                    self._enqueue_ui(lambda: (pb.configure(value=100), var_prog_stat.set("✅ 更新同步完成！"), messagebox.showinfo("更新完成", "已成功同步更新并完成兼容修补！", parent=dlg), dlg.destroy()))
+                except Exception as err:
+                    self._enqueue_ui(lambda e=err: (var_prog_stat.set(f"❌ 更新异常: {e}"), btn_confirm.configure(state=tk.NORMAL), messagebox.showerror("更新失败", str(e), parent=dlg)))
+
+            threading.Thread(target=_install_worker, daemon=True).start()
+
+        btn_confirm = FlatButton(btn_row, text="确认下载并安装", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_on_confirm)
+        btn_confirm.pack(side=tk.RIGHT, padx=(6, 0))
+        FlatButton(btn_row, text="稍后再说", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=lambda: (cancel_evt.set(), dlg.destroy())).pack(side=tk.RIGHT, padx=4)
+        if has_app:
+            FlatButton(btn_row, text="跳过此版本", bg=self.input_bg, fg=self.text_sub, font=(self.font_family, 9), padx=10, pady=5, command=_on_skip).pack(side=tk.LEFT)
+        if app_info.get("html_url"):
+            FlatButton(btn_row, text="🌐 查看 Release", bg=self.input_bg, fg=self.accent_blue, font=(self.font_family, 8), padx=8, pady=5, command=lambda: webbrowser.open(app_info["html_url"])).pack(side=tk.LEFT, padx=(6, 0))
+
+    def open_model_download_dialog(self):
+        """打开一键拉取缺失底模对话框（支持 HF 官方 / hf-mirror 国内镜像断点续传直下到 ./models）。"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("从 Hugging Face / 国内镜像拉取缺失底模")
+        dlg.geometry("620x400")
+        dlg.configure(bg=self.bg_dark)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_windows_dark_titlebar(dlg)
+
+        wrap = tk.Frame(dlg, bg=self.bg_dark, padx=14, pady=12)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(wrap, text="⬇️ 勾选需要补齐的底层大模型（支持 .part 断点续传，自动存入 ./models/）：", bg=self.bg_dark, fg=self.accent_blue, font=(self.font_family, 10, "bold"), anchor="w").pack(fill=tk.X, pady=(0, 8))
+
+        has_t = bool(self.var_transformer_path.get().strip() and Path(self.var_transformer_path.get().strip()).is_file())
+        has_te = bool(self.var_text_encoder_path.get().strip() and Path(self.var_text_encoder_path.get().strip()).is_file())
+        has_v = bool(self.var_vae_path.get().strip() and Path(self.var_vae_path.get().strip()).is_file())
+
+        var_dl_t = tk.BooleanVar(value=not has_t)
+        var_dl_te = tk.BooleanVar(value=not has_te)
+        var_dl_v = tk.BooleanVar(value=not has_v)
+        var_t_key = tk.StringVar(value="heal_int8")
+        var_te_key = tk.StringVar(value="te_int8")
+        var_mirror = tk.StringVar(value="auto")
+
+        grid = tk.Frame(wrap, bg=self.card_bg, padx=10, pady=10)
+        grid.pack(fill=tk.X, pady=(0, 10))
+        grid.columnconfigure(1, weight=1)
+
+        ttk.Checkbutton(grid, text="主模型 Transformer" + (" [已有]" if has_t else " [缺失]"), variable=var_dl_t).grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Combobox(grid, textvariable=var_t_key, values=["heal_int8", "heal_bf16", "base_int8", "base_bf16"], state="readonly", width=26).grid(row=0, column=1, sticky="ew", padx=8)
+
+        ttk.Checkbutton(grid, text="文本编码器 Qwen3.5" + (" [已有]" if has_te else " [缺失]"), variable=var_dl_te).grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(grid, textvariable=var_te_key, values=["te_int8", "te_bf16"], state="readonly", width=26).grid(row=1, column=1, sticky="ew", padx=8)
+
+        ttk.Checkbutton(grid, text="FLUX.2 VAE (~168MB)" + (" [已有]" if has_v else " [缺失]"), variable=var_dl_v).grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Label(grid, text="vae_small (flux2-vae_small.safetensors)").grid(row=2, column=1, sticky="w", padx=8)
+
+        ttk.Label(grid, text="下载线路偏好:").grid(row=3, column=0, sticky="w", pady=(8, 2))
+        ttk.Combobox(grid, textvariable=var_mirror, values=["auto", "hf_mirror", "huggingface"], state="readonly", width=26).grid(row=3, column=1, sticky="ew", padx=8, pady=(8, 2))
+
+        var_stat = tk.StringVar(value="提示：auto 会在有系统代理时直连 HF，否则自动优选国内镜像 hf-mirror.com")
+        tk.Label(wrap, textvariable=var_stat, bg=self.bg_dark, fg=self.accent_yellow, font=(self.font_family, 8), anchor="w").pack(fill=tk.X, pady=(2, 4))
+        pb = ttk.Progressbar(wrap, mode="determinate", maximum=100)
+        pb.pack(fill=tk.X, pady=(0, 10))
+
+        btn_row = tk.Frame(wrap, bg=self.bg_dark)
+        btn_row.pack(fill=tk.X)
+        cancel_evt = threading.Event()
+
+        def _start_dl():
+            keys = []
+            if var_dl_t.get():
+                keys.append(var_t_key.get())
+            if var_dl_te.get():
+                keys.append(var_te_key.get())
+            if var_dl_v.get():
+                keys.append("vae_small")
+            if not keys:
+                messagebox.showinfo("提示", "请至少勾选一个需要拉取的模型文件。", parent=dlg)
+                return
+            btn_go.configure(state=tk.DISABLED)
+
+            def _worker():
+                def _prog(got, tot, fn):
+                    pct = int(min(100, got * 100 / tot)) if tot > 0 else 0
+                    mb = got / (1024 ** 2)
+                    tot_mb = tot / (1024 ** 2) if tot > 0 else 0.0
+                    self._enqueue_ui(lambda p=pct, m=mb, tm=tot_mb, f=fn: (pb.configure(value=p), var_stat.set(f"正在下载 {f}: {m:.1f} / {tm:.1f} MB ({p}%)")))
+
+                res = download_missing_models(
+                    keys,
+                    target_root=PROJECT_ROOT / "models",
+                    mirror_mode=var_mirror.get(),
+                    on_progress=_prog,
+                    on_log=lambda s: self._enqueue_ui(lambda t=s: self.monitor.log(t)),
+                    cancel_event=cancel_evt,
+                )
+
+                def _done():
+                    dl_map = res.get("downloaded") or {}
+                    if dl_map.get("transformer"):
+                        self.var_transformer_path.set(dl_map["transformer"])
+                    if dl_map.get("text_encoder"):
+                        self.var_text_encoder_path.set(dl_map["text_encoder"])
+                    if dl_map.get("vae"):
+                        self.var_vae_path.set(dl_map["vae"])
+                    self.auto_scan_models(silent=True)
+                    self.save_local_config()
+                    if res.get("ok"):
+                        var_stat.set("✅ 所选底模拉取完成并已自动绑定路径！")
+                        messagebox.showinfo("拉取成功", "底模下载完成并已绑定，现在可以直接开始训练！", parent=dlg)
+                        dlg.destroy()
+                    else:
+                        btn_go.configure(state=tk.NORMAL)
+                        err_t = "\n".join(res.get("errors") or [])
+                        var_stat.set(f"⚠️ 未全部完成: {err_t[:80]}")
+                        if not res.get("cancelled"):
+                            messagebox.showwarning("部分未完成", f"下载未全部成功（已保存断点 .part，可重试续传）：\n{err_t}", parent=dlg)
+
+                self._enqueue_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn_go = FlatButton(btn_row, text="开始断点下载", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_start_dl)
+        btn_go.pack(side=tk.RIGHT, padx=(6, 0))
+        FlatButton(btn_row, text="取消 / 关闭", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=lambda: (cancel_evt.set(), dlg.destroy())).pack(side=tk.RIGHT)
+
+    def open_env_selector_dialog(self):
+        """全盘扫描并展示可用 Python / 整合包环境列表供一键切换复用。"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("全盘检索并切换训练 Python 环境")
+        dlg.geometry("760x420")
+        dlg.configure(bg=self.bg_dark)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_windows_dark_titlebar(dlg)
+
+        wrap = tk.Frame(dlg, bg=self.bg_dark, padx=12, pady=10)
+        wrap.pack(fill=tk.BOTH, expand=True)
+        var_scan_msg = tk.StringVar(value="⏳ 正在全盘扫描 ComfyUI / 秋叶 / StabilityMatrix / Conda / 系统 Python，请稍候...")
+        tk.Label(wrap, textvariable=var_scan_msg, bg=self.bg_dark, fg=self.accent_blue, font=(self.font_family, 9, "bold"), anchor="w").pack(fill=tk.X, pady=(0, 6))
+
+        cols = ("status", "path")
+        tree = ttk.Treeview(wrap, columns=cols, show="headings", height=13)
+        tree.heading("status", text="探测评估（版本 / 加速后端 / 依赖状态）")
+        tree.heading("path", text="Python 绝对路径")
+        tree.column("status", width=410)
+        tree.column("path", width=310)
+        tree.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        def _scan():
+            res = select_best_train_python(
+                saved_train_py=self.var_train_python.get().strip(),
+                saved_comfy_dir=self.var_comfy_dir.get().strip(),
+                trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
+                include_drive_scan=True,
+            )
+            cands = res.get("candidates") or []
+
+            def _fill():
+                tree.delete(*tree.get_children())
+                for c_item in sorted(cands, key=lambda x: x.get("score", 0), reverse=True):
+                    tree.insert("", tk.END, values=(c_item.get("label", ""), c_item.get("path", "")))
+                var_scan_msg.set(f"✅ 扫描完成，共发现 {len(cands)} 个 Python 候选环境（双击或选中后点【采用此环境】）：")
+
+            self._enqueue_ui(_fill)
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+        def _use_selected(_evt=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            if len(vals) >= 2:
+                self.var_train_python.set(vals[1])
+                self.var_train_env_stat.set(vals[0])
+                self.save_local_config()
+                dlg.destroy()
+
+        tree.bind("<Double-1>", _use_selected)
+        btn_row = tk.Frame(wrap, bg=self.bg_dark)
+        btn_row.pack(fill=tk.X)
+        FlatButton(btn_row, text="采用此环境", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_use_selected).pack(side=tk.RIGHT, padx=(6, 0))
+        FlatButton(btn_row, text="关闭", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=dlg.destroy).pack(side=tk.RIGHT)
+
+    def run_runtime_bootstrap_dialog(self):
+        """提供三种一键环境配置方式：零污染复用整合包 / 包内独立 venv / 纯云端轻量模式。"""
+        if self.is_training:
+            messagebox.showwarning("训练进行中", "请先停止当前训练后再调整运行环境。")
+            return
+        cur_py = self.var_train_python.get().strip() or resolve_train_python("", self.var_comfy_dir.get().strip())
+        probe = probe_python_runtime(cur_py, trainer_dir=PROJECT_ROOT / "KohakuMossTrainer")
+        gpus = detect_local_gpus()
+
+        choice_win = tk.Toplevel(self.root)
+        choice_win.title("包内环境自动配置与零污染依赖补齐")
+        choice_win.geometry("560x280")
+        choice_win.configure(bg=self.bg_dark)
+        choice_win.transient(self.root)
+        choice_win.grab_set()
+        apply_windows_dark_titlebar(choice_win)
+
+        w = tk.Frame(choice_win, bg=self.bg_dark, padx=14, pady=12)
+        w.pack(fill=tk.BOTH, expand=True)
+        tk.Label(w, text="⚡ 选择跨机环境自举方案（所有改动仅写入项目目录，绝不破坏他人整合包）：", bg=self.bg_dark, fg=self.accent_blue, font=(self.font_family, 9, "bold"), wraplength=520, justify=tk.LEFT).pack(fill=tk.X, pady=(0, 8))
+
+        var_m = tk.StringVar(value="reuse_overlay" if probe.get("usable_for_train") else ("install_isolated" if gpus else "cloud_lightweight"))
+        ttk.Radiobutton(w, text=f"零污染复用已有 GPU Python 仅往 runtime/overlay_site 补齐缺包 ({Path(cur_py).name})", variable=var_m, value="reuse_overlay", state=("normal" if probe.get("usable_for_train") else "disabled")).pack(anchor="w", pady=4)
+        ttk.Radiobutton(w, text="全新部署项目包内独立 ./venv（uv 拉取带 Tk Python 3.12 + 匹配驱动 PyTorch）", variable=var_m, value="install_isolated").pack(anchor="w", pady=4)
+        ttk.Radiobutton(w, text="纯云端轻量模式（免下载 3GB PyTorch，仅补齐 Pillow / kaggle / huggingface_hub）", variable=var_m, value="cloud_lightweight").pack(anchor="w", pady=4)
+
+        def _go():
+            mode = var_m.get()
+            choice_win.destroy()
+            self.monitor.log(f"\n[环境部署] 开始执行 {mode}（详细日志实时输出至本面板）...\n")
+
+            def _worker():
+                try:
+                    res = bootstrap_local_runtime(
+                        mode=mode,
+                        target_python=cur_py,
+                        trainer_dir=PROJECT_ROOT / "KohakuMossTrainer",
+                        project_root=PROJECT_ROOT,
+                        on_log=lambda txt: self._enqueue_ui(lambda t=txt: self.monitor.log(t)),
+                    )
+                    def _done():
+                        if res.get("train_python"):
+                            self.var_train_python.set(res["train_python"])
+                        self.var_train_env_stat.set(f"✅ 包内环境就绪 ({res.get('mode')}) -> {res.get('train_python')}")
+                        self.save_local_config()
+                        messagebox.showinfo("配置完成", f"环境部署成功！\n模式：{res.get('mode')}\n解释器：{res.get('train_python')}")
+
+                    self._enqueue_ui(_done)
+                except Exception as err:
+                    self._enqueue_ui(lambda e=err: (self.monitor.log(f"❌ [环境部署失败] {e}\n"), messagebox.showerror("部署失败", str(e))))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn_f = tk.Frame(w, bg=self.bg_dark)
+        btn_f.pack(fill=tk.X, pady=(16, 0))
+        FlatButton(btn_f, text="立即执行", bg=self.accent_green, fg="#11111b", font=(self.font_family, 9, "bold"), padx=12, pady=5, command=_go).pack(side=tk.RIGHT, padx=(6, 0))
+        FlatButton(btn_f, text="取消", bg=self.input_bg, fg=self.text_main, font=(self.font_family, 9), padx=10, pady=5, command=choice_win.destroy).pack(side=tk.RIGHT)
+
+    def run_hardware_doctor_dialog(self, clear_failures: bool = False):
+        """运行 KohakuMossTrainer 官方 doctor 并展示 MSVC / SDK / nvcc / 算子矩阵体检结果。"""
+        py_exe = self.var_train_python.get().strip() or resolve_train_python("", self.var_comfy_dir.get().strip())
+        trainer_dir = PROJECT_ROOT / "KohakuMossTrainer"
+        res = run_kohakumoss_doctor(py_exe, trainer_dir, clear_failures=clear_failures)
+        if not res.get("ok"):
+            messagebox.showerror("硬件诊断失败", f"未能完成诊断：\n{res.get('error')}")
+            return
+        rep = res.get("report") or {}
+        lines = [
+            f"OS: {rep.get('os')} {rep.get('os_release')} | Python: {rep.get('python')} | PyTorch CUDA: {rep.get('torch_cuda') or 'None'}",
+            f"解释器: {py_exe}",
+            "",
+            "--- 检测到的显卡设备 ---",
+        ]
+        for d in rep.get("devices") or []:
+            lines.append(f"  GPU[{d.get('index')}]: {d.get('name')} | Arch: {d.get('arch')} | VRAM: {d.get('memory_gib')} GiB | BF16={d.get('bf16')} | FP8={d.get('fp8')}")
+        lines.extend(["", f"--- MSVC C++ 工具链 ---", f"  {rep.get('msvc')}", "", "--- 编译器检测 ---"])
+        for k, v in (rep.get("compilers") or {}).items():
+            lines.append(f"  {k}: {v}")
+        lines.extend(["", "--- 缺失项与修复建议 (missing) ---"])
+        miss = rep.get("missing") or []
+        if not miss:
+            lines.append("  ✅ missing: nothing（全部核心算子与编译工具链就绪！）")
+        else:
+            for item in miss:
+                lines.append(f"  ⚠️ {item.get('what')}\n     建议修复: {item.get('fix')}")
+        bfail = rep.get("backend_failures") or {}
+        if bfail:
+            lines.extend(["", "--- 历史失败内核缓存（可点 Tab 3 重新诊断清除） ---"])
+            for k, v in bfail.items():
+                lines.append(f"  • {k}: {v}")
+        show_text_viewer_dialog(self.root, "KohakuMossTrainer 硬件与工具链体检报告 (Doctor)", "\n".join(lines), self.font_family)
 
     def auto_scan_models(self, silent: bool = True):
         """异步/极速自检本地 ComfyUI 与 models/ 底座权重；三路径均已存在时免全盘扫描，失效路径自动清空重探。"""
@@ -3531,7 +4035,10 @@ class ModernLocalTrainerGUI:
             subsets_manifest_path.parent.mkdir(parents=True, exist_ok=True)
             subsets_manifest_path.write_text(json.dumps(self.subsets, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        cmd = build_train_command(cleaned, mode_code, subsets_manifest_path)
+        raw_gpu_sel = (self.var_gpu_device.get() or "auto").strip()
+        gpu_idx = raw_gpu_sel.split(":", 1)[0].strip() if ":" in raw_gpu_sel else raw_gpu_sel
+        train_py = self.var_train_python.get().strip() or resolve_train_python("", self.var_comfy_dir.get().strip())
+        cmd = build_train_command(cleaned, mode_code, subsets_manifest_path, train_python=train_py, gpu_device=gpu_idx)
 
         self.is_training = True
         self._pause_requested = False
@@ -3551,6 +4058,14 @@ class ModernLocalTrainerGUI:
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
+            raw_gpu_sel = (self.var_gpu_device.get() or "auto").strip()
+            gpu_idx = raw_gpu_sel.split(":", 1)[0].strip() if ":" in raw_gpu_sel else raw_gpu_sel
+            env.update(get_safe_ascii_cache_env(PROJECT_ROOT, gpu_idx))
+            env["PYTHONPATH"] = build_runtime_pythonpath(
+                PROJECT_ROOT / "KohakuMossTrainer",
+                PROJECT_ROOT,
+                env.get("PYTHONPATH", ""),
+            )
 
             self.process = subprocess.Popen(
                 cmd,

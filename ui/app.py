@@ -991,7 +991,7 @@ class ModernLocalTrainerGUI:
             return
         if self._adv_expanded:
             self.adv_drawer_frame.pack_forget()
-            self.btn_adv_toggle.config(text="▸ 展开高阶算法 / 防过拟合 / 引擎调优区 (v1.9 专业参数)")
+            self.btn_adv_toggle.config(text="▸ 展开高阶算法 / 防过拟合 / 引擎调优区 (专业参数)")
             self._adv_expanded = False
         else:
             self.adv_drawer_frame.pack(fill=tk.X, pady=(6, 2))

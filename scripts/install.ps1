@@ -18,8 +18,15 @@ $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 
+$appVersion = "1.10.2"
+$versionFile = Join-Path $projectRoot "VERSION"
+if (Test-Path $versionFile) {
+    $rawVer = (Get-Content $versionFile -Raw -Encoding UTF8).Trim()
+    if ($rawVer) { $appVersion = $rawVer }
+}
+
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "  OpenMOSS MOSS-Image 本地/云端跨 PC 智能环境配置工具 (v1.10.1)" -ForegroundColor Green
+Write-Host "  OpenMOSS MOSS-Image 本地/云端跨 PC 智能环境配置工具 (v$appVersion)" -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 
 # 1. 初始化资产标准目录

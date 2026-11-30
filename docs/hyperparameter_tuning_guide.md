@@ -114,7 +114,7 @@ $$\text{GUI 推荐核心步数 (Steps)} = \max\left(\text{StepFloor},\ \left\lce
 | **时间步分布与重心 (`--timestep` & `--timestep_mu`)** | `moss` / `uniform` / `logit_normal` | 训练期始终维持 **`shift = 1.0`**。默认 `moss`（`1 - sigmoid(Z)`）：**`mu` 越大越偏向低噪细节**（`-0.85` 标准画风 / `-0.60` 多画风 / `-0.30` 满秩 LoKr 精细笔触 / `0.0` 对称概念 / `0.35` 角色五官）。若切换至 `logit_normal`，**`mu` 符号与 `moss` 完全相反**（负数才偏低噪细节）。 |
 | **底模计算精度 (`--base_precision`)** | `auto` / `int8` / `fp8` / `fp8_compute` / `compute` | `int8` 底模加载 + `bf16` 训练占用极低显存（~5.4 GB 权重）且可跑满 RTX 30/40 全系；而 `bf16` 底模 + `fp8_compute` 需 Ada（RTX 40 系）/ L4 / A100 显卡（`sm89+`）并强制搭配 `FP8_DGRAD="16bit"`，且**禁止对 `int8_convrot` 底模强开 `fp8`**。 |
 
-### 5.1 八大内置实战预设模板核心参数矩阵（v1.8.5）
+### 5.1 内置实战预设模板核心参数矩阵
 
 | 预设模板 | Repeats / Epochs | Rank / Alpha | 算法与关键策略 | LoRA+ | 优化器 / EMA | GradAcc | Timestep & Mu | 本地 LR (双卡 T4) |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |

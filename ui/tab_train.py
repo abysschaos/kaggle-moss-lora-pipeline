@@ -460,7 +460,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     # ==================== 可折叠高阶算法/防过拟合/优化器抽屉 ====================
     app.btn_adv_toggle = FlatButton(
         hp_card,
-        text="▸ 展开高阶算法 / 防过拟合 / 引擎调优区 (v1.9 专业参数)",
+        text="▸ 展开高阶算法 / 防过拟合 / 引擎调优区 (专业参数)",
         bg=c["input_bg"],
         fg=c["accent_purple"],
         font=(c["font_family"], 8, "bold"),
@@ -605,7 +605,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     app.cb_background.pack(side=tk.LEFT, padx=(3, 0))
     HoverTooltip(app.cb_background, "透明 PNG 抠图合成为 RGB 的底色填充（默认 white；人物抠图立绘建议改 gray 避免死记纯白背景）。")
 
-    # v1.9.0 JSONL 多粒度标注 & 引擎加速行
+    # JSONL 多粒度标注 & 引擎加速行
     caption_accel_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
     caption_accel_row.pack(fill=tk.X, pady=(0, 5))
     tk.Label(caption_accel_row, text="标注流:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
@@ -635,7 +635,7 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     tk.Label(caption_accel_row, text="释缓:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
     ttk.Combobox(caption_accel_row, textvariable=app.var_step_release, values=["none", "empty_cache", "10"], state="normal", width=10).pack(side=tk.LEFT, padx=(2, 0))
 
-    # v1.9.0 训练中出图预览 (8G/6G 强制禁用) & Teacher 防撞脸蒸馏
+    # 训练中出图预览 (8G/6G 强制禁用) & Teacher 防撞脸蒸馏
     preview_teacher_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
     preview_teacher_row.pack(fill=tk.X, pady=(0, 4))
     tk.Label(preview_teacher_row, text="每N步预览:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)

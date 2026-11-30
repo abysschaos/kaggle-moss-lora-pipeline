@@ -576,6 +576,20 @@ class TaskProfilesTests(unittest.TestCase):
 
         self.assertEqual(undefined_hits, [], f"发现未定义符号：{undefined_hits}")
 
+    def test_no_hardcoded_version_labels_in_ui_widgets(self):
+        """回归守卫：ui/*.py 字符串字面量中不得出现硬编码 vX.Y 版本标签（仅主标题使用动态 APP_VERSION）。"""
+        import re
+
+        pat = re.compile(r"v\d+\.\d+(?:\.\d+)?", re.IGNORECASE)
+        hits = []
+        for path in sorted((PROJECT_ROOT / "ui").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if pat.search(node.value):
+                        hits.append(f"{path.relative_to(PROJECT_ROOT)}:{node.lineno}:{node.value!r}")
+        self.assertEqual(hits, [], f"发现硬编码 UI 版本文案：{hits}")
+
     def test_hf_token_standard_storage_and_kaggle_projects_crud(self):
         """验证 HF Token 本机标准路径读写删隔离，以及档案级 Kaggle 项目网址登记、保留、便携导出脱敏与移除。"""
         with tempfile.TemporaryDirectory() as tmp:

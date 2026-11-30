@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.2] - 2026-12-01
+
+### Changed
+- **统一单一版本信源、清除界面与文档多余硬编码版本号（[`ui/tab_train.py`](ui/tab_train.py) / [`ui/app.py`](ui/app.py) / [`scripts/install.ps1`](scripts/install.ps1) / [`README.md`](README.md)）**：
+  - 移除训练面板高阶折叠按钮上的 `v1.9` 硬编码字样及注释内多余版本号，GUI 仅在窗口标题栏与更新中心动态展示 `VERSION`；
+  - 将 [`scripts/install.ps1`](scripts/install.ps1) 横幅改为动态读取根目录 `VERSION`，同步清理 `README.md` 与 `docs/` 中多余的装饰性旧版本标签。
+
+### Added
+- **UI 硬编码版本号静态回归守卫（[`tests/test_task_profiles.py`](tests/test_task_profiles.py)）**：
+  - 新增 `test_no_hardcoded_version_labels_in_ui_widgets`，通过 AST 扫描强制禁止在 `ui/*.py` 控件字符串中硬编码 `vX.Y` 版本标签。
+
 ## [1.10.1] - 2026-12-01
 
 ### Added
@@ -416,7 +427,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...HEAD
+[1.10.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...v1.10.2
 [1.10.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...v1.10.1
 [1.10.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.0...v1.9.1

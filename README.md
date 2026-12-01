@@ -80,7 +80,7 @@ flowchart LR
 ### 方式一：Windows 本地极速上手（3 步零黑框启动）
 
 #### 1. 获取项目代码与发行工具
-- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.2)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.2_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
+- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.3)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.3_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
 
 #### 2. 环境就绪与原生启动器构建
 - **若本机已安装 ComfyUI / 秋叶 / StabilityMatrix / Conda 整合包**：启动器与控制台会自动全盘扫描并将缺失训练包隔离装入 `runtime/overlay_site`（零污染不破坏他人原有整合包）。
@@ -112,7 +112,7 @@ flowchart LR
    - **☁️ R2 私有存储**：填入 Cloudflare R2 Account ID / Bucket / API 密钥并安全存至 `~/.kaggle/r2_credentials.json`，自动上传压缩包并签发 7 天 AWS4 预签名直链供 Kaggle 私有拉取；
    - **📦 Kaggle 私有集**：直接将图集上传为 Kaggle Private Dataset 并挂载。
 3. **一键开炼或免排队交互式直推（带防过曝检查）**：点击绿色主按钮进入后台批处理队列一键启动（推送双卡前若检测到高曝光隐患会弹出自动重算/强推确认窗）；若遇账号占槽或后台 `QUEUED` 堵车（网页新建空白笔记本却可秒运行），直接点击 **【⚡ 免排队：推送为交互式 Notebook 并打开网页直接跑 (绕过后台排队)】**（`--no-run` Quick Save，自动切换至独立 `-nb` 后缀防与同名 `script` 撞型，并通过 `%%writefile` 明文隐藏单元写出脚本 + 实时流式输出）：打开预览页若看到 `Version 1 of 1` / `Runtime: 9s` / 黑色 **`Edit`** 按钮代表保存成功（尚未开始执行），先点击右上角黑色 **`Edit`** 进入编辑器，关掉左下角 `View Active Events` 占槽旧会话后再点顶部 **`Run All`** 即可在交互式 GPU 池开机；也可点击【📦 导出免 API 手动上传包】生成预填 `.ipynb` 与操作指南。
-4. **日志监控、停机控制与一键拉回**：开启【⏱️ 自动轮询 (30s)】或点【📜 拉取云端日志】在右侧查看输出（遇到 `QUEUED` 时自动运行 `diagnose_kaggle_queue_blockers` 巡检同账号占槽任务与交互式 GPU 草稿并标出提醒）；若需中止，可点【🛑 停监控 & 去网页点 Stop】或经高危二次确认后执行【🗑️ 强删云端任务】；待云端变成 `COMPLETE` 后点【3️⃣ 一键拉回成品权重】，软件自动下载解压到 `output/<lora_name>/`、同步至 `ComfyUI/models/loras/`，并在右侧画出云端收敛 `Loss / EMA` 曲线！
+4. **日志监控、停机控制与按需一键拉回**：开启【⏱️ 自动轮询 (30s)】或点【📜 拉取云端日志】在右侧查看输出（遇到 `QUEUED` 时自动运行 `diagnose_kaggle_queue_blockers` 巡检同账号占槽任务与交互式 GPU 草稿并标出提醒）；云端采用 `/tmp` 冷热存储分离防 20 GB 爆盘，并支持超时早停/勾选 `--keep_cloud_resume` 时按需保住最新 1 份无损断点至 `/kaggle/working/resume_latest/`；待云端变成 `COMPLETE` 后可按 **【🎯 仅最终 ComfyUI 成品 / 📦 全部导出权重 / 🗂️ 完整原始输出】** 范围点击【3️⃣ 一键拉回成品权重】，通过 `--file-pattern` 跳过数 GB 优化器断点直拉纯净成品至 `output/<lora_name>/`、优选同步 `-comfy` 权重至 `ComfyUI/models/loras/`，并在右侧画出云端收敛 `Loss / EMA` 曲线！
 
 #### 备选方式：纯网页端 Notebook 运行
 1. 将本地图片与同名 `.txt` 自然语言标注打包为 ZIP（或使用桌面端导出的免 API 上传包），在 Kaggle 创建私有 Dataset（**+ Create -> New Dataset**）。
@@ -216,6 +216,7 @@ python train_local.py `
 | `SUBSETS_JSON` | 空 | `train_moss.py` | 多子集配比 JSON 数组或文件路径 |
 | `HF_DATASET_REPO` / `HF_DATASET_SUBDIR` / `HF_DATASET_REVISION` | 空 / 空 / `main` | `train_moss.py` | 从 Hugging Face Dataset 仓库免本地上传直拉训练图集，支持指定仓内子目录与分支 |
 | `MAX_RUN_MINUTES` | `540` | `train_moss.py` | 云端最大运行时长守护（分钟），到点自动触发优雅存盘与压缩打包防 12h 硬超时丢失；`0` 为关闭 |
+| `KEEP_CLOUD_RESUME` | `False` | `train_moss.py` | 是否在 100% 跑完后也在 `/kaggle/working/resume_latest/` 额外留存最新 1 份完整断点（超时早停时自动保留） |
 
 ---
 
@@ -240,7 +241,7 @@ python train_local.py `
 
 ```text
 kaggle_moss_lora_pipeline/
-├── VERSION                                    # 单一版本信源 (1.10.2)
+├── VERSION                                    # 单一版本信源 (1.10.3)
 ├── LICENSE                                    # Apache License 2.0 开源协议
 ├── CHANGELOG.md                               # Keep a Changelog 1.1.0 演进记录
 ├── README.md                                  # 项目主文档与全双轨操作指南
@@ -339,9 +340,12 @@ kaggle_moss_lora_pipeline/
 
 ## 更新计划 (Roadmap)
 
-以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.2`）：
+以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.3`）：
 
-### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.2`)
+### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.3`)
+- **✅ 已在 `v1.10.3` 交付 — 云端冷热存储分离防 20GB 爆盘、按需无损断点留存、精准轻量拉回与双轨 EMA 归档修复**：
+  - 云端 `train_moss.py` 取消向 `/kaggle/working/runs` 建软链，将大容量优化器断点与 `ema_snapshots/` 留在大容量 `/tmp`（60 GB+）并通过后台轻量线程同步成品至 `/kaggle/working/output/`，超时早停或启用 `--keep_cloud_resume` 时按需保住最新 1 份完整无损断点；双轨统一收紧 `SAVE_MINUTES=0 / KEEP_LAST=2`，云端升级 `HF_XET_HIGH_PERFORMANCE=1`；
+  - `core/kaggle_bridge.py` 与 Tab 4 新增 **【🎯 仅最终 ComfyUI 成品 / 📦 全部导出权重 / 🗂️ 完整原始输出】** `--file-pattern` 精准过滤拉回，修复 Power EMA 文件名互相覆盖与 `ema.safetensors` / `optim*` 泄漏进成品目录的问题，双轨同步 ComfyUI 时优选仅拷贝 `-comfy` 家族权重。
 - **✅ 已在 `v1.10.2` 交付 — 清除界面与文档多余硬编码版本号、单一版本信源强约束与静态回归守卫**：
   - 清除训练面板高阶折叠按钮 `v1.9` 字样及文档/脚本内多余装饰性版本号，`scripts/install.ps1` 改为动态读取根目录 `VERSION`；在 `tests/test_task_profiles.py` 增设 `test_no_hardcoded_version_labels_in_ui_widgets` 防止 UI 再次出现硬编码版本标签。
 - **✅ 已在 `v1.10.1` 交付 — HF Token 标准路径持久化、档案级 Kaggle 项目管理与核心弹窗/`mix` 布尔热修**：

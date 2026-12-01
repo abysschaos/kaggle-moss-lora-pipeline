@@ -24,7 +24,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.2"
+    return "1.10.3"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:
@@ -349,6 +349,9 @@ parser.add_argument("--hf_token", type=str, default="",
                     help="Optional Hugging Face access token (prefer HF_TOKEN env or Kaggle Secrets)")
 parser.add_argument("--max_run_minutes", type=int, default=int(os.environ.get("MAX_RUN_MINUTES", "540")),
                     help="Graceful auto-save & exit time limit in minutes before Kaggle 12h timeout (0=disable, default: 540)")
+parser.add_argument("--keep_cloud_resume", action="store_true",
+                    default=_env_bool("KEEP_CLOUD_RESUME"),
+                    help="Preserve single latest full lossless resume checkpoint under /kaggle/working/resume_latest even after 100% completion (auto-enabled when stopped by --max_run_minutes)")
 parser.add_argument("--kohakumoss_ref", type=str, default=os.environ.get("KOHAKUMOSS_REF", "main"),
                     help="Git branch/tag/commit SHA to clone for KohakuMossTrainer (default: main)")
 parser.add_argument("--config_json", type=str, default=os.environ.get("CLOUD_CONFIG_JSON", ""),
@@ -669,7 +672,7 @@ if HF_TOKEN:
     os.environ["HUGGING_FACE_HUB_TOKEN"] = str(HF_TOKEN)
 os.environ["HF_HOME"] = "/tmp/huggingface"
 os.environ["TORCH_EXTENSIONS_DIR"] = "/tmp/torch_extensions"
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["TRANSFORMERS_NO_TF"] = "1"
 os.environ["TRANSFORMERS_NO_FLAX"] = "1"
 
@@ -678,11 +681,11 @@ os.makedirs("/tmp/models/diffusion_models", exist_ok=True)
 os.makedirs("/tmp/models/text_encoders", exist_ok=True)
 os.makedirs("/tmp/models/vae", exist_ok=True)
 
-# 前置安装外围高速传输与训练工具（保证 Section 3 云端直拉 Hugging Face 图集可直接启用 hf-transfer）
-print("\n>>> Installing auxiliary utilities (huggingface_hub, hf-transfer, safetensors, bitsandbytes)...")
+# 前置安装外围高速传输与训练工具（启用 hf_xet 高速并发下载通道）
+print("\n>>> Installing auxiliary utilities (huggingface_hub, safetensors, bitsandbytes)...")
 subprocess.run([
     sys.executable, "-m", "pip", "install", "-q",
-    "huggingface_hub", "hf-transfer", "safetensors", "bitsandbytes", "ftfy"
+    "huggingface_hub", "safetensors", "bitsandbytes", "ftfy"
 ], check=True)
 
 workspace_data_root = "/tmp/workspace_dataset"
@@ -1483,15 +1486,18 @@ hf_hub_download(
 )
 print("All model weights successfully downloaded to /tmp/models!")
 
-# 7.8 提前建立 /kaggle/working/runs 软链接，确保断点检测与实时落盘统一
-working_runs = "/kaggle/working/runs"
-os.makedirs(working_runs, exist_ok=True)
-trainer_runs = os.path.join(trainer_dir, "runs")
-if os.path.exists(trainer_runs) and not os.path.islink(trainer_runs):
-    shutil.rmtree(trainer_runs)
-if not os.path.exists(trainer_runs):
-    os.symlink(working_runs, trainer_runs)
-    print(f"Created real-time runs symlink: {trainer_runs} -> {working_runs}")
+# 7.8 冷热存储分离：大容量 checkpoints/ema_snapshots 全程落盘 /tmp (~60GB+)，轻量成品同步至 /kaggle/working/output (20GB限额)
+runs_root = os.path.join(trainer_dir, "runs")
+working_output_root = "/kaggle/working/output"
+working_resume_root = "/kaggle/working/resume_latest"
+if os.path.islink(runs_root):
+    os.unlink(runs_root)
+os.makedirs(runs_root, exist_ok=True)
+os.makedirs(working_output_root, exist_ok=True)
+print(
+    f"Hot/Cold storage active: checkpoints & ema_snapshots -> {runs_root} (/tmp), "
+    f"lightweight exports -> {working_output_root} (/kaggle/working)"
+)
 
 
 def _inspect_safetensors(sf_path: str) -> dict:
@@ -1664,9 +1670,14 @@ if train_mode == "resume":
     search_roots = []
     if args.resume_from and args.resume_from.lower() not in ("auto", "latest") and os.path.exists(args.resume_from):
         search_roots.append(args.resume_from)
-    default_c_root = os.path.join(working_runs, "moss", args.lora_name, "checkpoints")
-    if os.path.exists(default_c_root):
-        search_roots.append(default_c_root)
+    for cand_root in (
+        os.path.join(working_resume_root, args.lora_name),
+        working_resume_root,
+        os.path.join("/kaggle/working/runs", "moss", args.lora_name, "checkpoints"),
+        os.path.join(runs_root, "moss", args.lora_name, "checkpoints"),
+    ):
+        if os.path.exists(cand_root):
+            search_roots.append(cand_root)
     if os.path.exists("/kaggle/input"):
         for r, d, files in os.walk("/kaggle/input"):
             if "state.json" in files and "trainable.safetensors" in files:
@@ -1713,7 +1724,7 @@ if train_mode == "init_from":
             if sfs:
                 chosen_sf = sorted(sfs, key=os.path.getmtime, reverse=True)[0]
     if not chosen_sf:
-        # 自动从 /kaggle/working/output 或 /kaggle/input 搜索已训练好的 LoRA .safetensors
+        # 自动从 /kaggle/working/output 或 /kaggle/input 搜索已训练好的 LoRA .safetensors（优先 -trainable）
         cand_sfs = glob.glob(f"/kaggle/working/output/{args.lora_name}/*.safetensors") + \
                    glob.glob("/kaggle/input/**/*.safetensors", recursive=True)
         cand_sfs = [
@@ -1723,7 +1734,14 @@ if train_mode == "init_from":
             and "flux2" not in os.path.basename(f).lower()
         ]
         if cand_sfs:
-            chosen_sf = sorted(cand_sfs, key=os.path.getmtime, reverse=True)[0]
+            cand_sfs.sort(
+                key=lambda f: (
+                    1 if os.path.basename(f).lower().endswith("-trainable.safetensors") or os.path.basename(f).lower() == "trainable.safetensors" else 0,
+                    os.path.getmtime(f),
+                ),
+                reverse=True,
+            )
+            chosen_sf = cand_sfs[0]
 
     if not chosen_sf:
         raise FileNotFoundError("No existing .safetensors LoRA found for --train_mode=init_from!")
@@ -2059,8 +2077,8 @@ WD_RULES = "{args.wd_rules}"
 TIMESTEP = "{timestep_mode}"
 {timestep_kwargs_str}
 SAVE_EVERY = {save_every_val}
-SAVE_MINUTES = 25
-KEEP_LAST = 5
+SAVE_MINUTES = 0
+KEEP_LAST = 2
 SAVE_FORMAT = "{resolved_save_format}"
 SAVE_FUSED_QKV = False
 {schedule_cfg_str}
@@ -2101,50 +2119,9 @@ with open(data_cfg_file, "w", encoding="utf-8") as f:
     f.write(sanitized_cfg.strip() + "\n")
 print("Sanitization complete! Knobs TEXT_ENCODER_KWARGS and IMAGE_ENCODER_KWARGS physically removed.")
 
-# 10. 启动核心 LoRA 深度训练（内置超时自动存盘守护）
-pause_signal_file = "/tmp/.pause_request"
-if os.path.exists(pause_signal_file):
-    try:
-        os.remove(pause_signal_file)
-    except Exception:
-        pass
-os.environ["KOHAKUMOSS_PAUSE_FILE"] = pause_signal_file
-
-max_run_min = max(0, int(getattr(args, "max_run_minutes", 540)))
-guard_stop, guard_state = _start_max_runtime_guard(max_run_min, pause_signal_file, SCRIPT_START_MONOTONIC)
-if max_run_min > 0:
-    print(f" [Auto-Save Guard] Enabled runtime budget guard: {max_run_min} minutes (auto-save & archive before Kaggle 12h limit).")
-
-print(f"\n>>> Starting {effective_steps}-step Deep LoRA Training Loop: '{args.lora_name}' (Mode={train_mode.upper()}, Variant={selected_variant.upper()}, VRAM={effective_preset}, Res={args.resolution})...")
-start_time = time.time()
-train_cmd = [
-    "kogine", "run", "scripts/train/moss.py",
-    "--config", f"configs/user/{args.lora_name}.py"
-]
-print("Executing command:", " ".join(train_cmd))
-try:
-    subprocess.run(train_cmd, check=True)
-finally:
-    guard_stop.set()
-elapsed = time.time() - start_time
-guard_note = " [Stopped gracefully by Auto-Save Guard]" if guard_state.get("triggered") else ""
-print(f" [OK] Core training completed in {elapsed / 60:.2f} minutes ({elapsed / max(1, effective_steps - resumed_step):.2f} s/step){guard_note}!")
-
-# 11. 智能检索所有生成的 .safetensors 权重并归档打包
-print("\n>>> Locating and packaging all generated .safetensors weights...")
-output_lora_dir = f"/kaggle/working/output/{args.lora_name}"
+# 10. 启动核心 LoRA 深度训练（内置超时自动存盘守护 + 轻量级异步成品同步）
+output_lora_dir = os.path.join(working_output_root, args.lora_name)
 os.makedirs(output_lora_dir, exist_ok=True)
-ckpt_archive_dir = os.path.join(output_lora_dir, "checkpoints")
-run_lora_dir = os.path.join(working_runs, "moss", args.lora_name)
-run_ckpts_root = os.path.join(run_lora_dir, "checkpoints")
-if not os.path.isdir(run_lora_dir):
-    alt_dirs = [
-        p for p in glob.glob(f"{trainer_dir}/**/runs/moss/{args.lora_name}", recursive=True)
-        if os.path.isdir(p)
-    ]
-    if alt_dirs:
-        run_lora_dir = alt_dirs[0]
-        run_ckpts_root = os.path.join(run_lora_dir, "checkpoints")
 
 
 def _extract_ckpt_step(step_dir: str) -> int:
@@ -2160,96 +2137,250 @@ def _extract_ckpt_step(step_dir: str) -> int:
     return int(m_st.group(1)) if m_st else 0
 
 
-step_records = []
-if os.path.isdir(run_ckpts_root):
-    for step_dir in sorted(glob.glob(os.path.join(run_ckpts_root, "step_*"))):
-        if not os.path.isdir(step_dir) or step_dir.endswith(".partial"):
-            continue
-        s_num = _extract_ckpt_step(step_dir)
-        exp_dir = os.path.join(step_dir, "export")
-        comfy_f, lyco_f, ema_exports = None, None, []
-        if os.path.isdir(exp_dir):
-            for sf in sorted(glob.glob(os.path.join(exp_dir, "*.safetensors"))):
-                if os.path.getsize(sf) <= 0:
+def _resolve_run_lora_dir() -> str:
+    cand = os.path.join(runs_root, "moss", args.lora_name)
+    if os.path.isdir(cand):
+        return cand
+    alt_dirs = [
+        p for p in glob.glob(f"{trainer_dir}/**/runs/moss/{args.lora_name}", recursive=True)
+        if os.path.isdir(p)
+    ]
+    return alt_dirs[0] if alt_dirs else cand
+
+
+def _format_step_adapter_name(src_filename: str, lora_name: str, step_num: int):
+    low_n = str(src_filename or "").lower()
+    if not low_n.endswith(".safetensors"):
+        return None
+    if low_n in ("trainable.safetensors", "ema.safetensors") or low_n.startswith("optim") or low_n.startswith("rng_"):
+        return None
+    m_ema = re.search(r"-(?:power|ema)[^/\\]*\.safetensors$", low_n)
+    if m_ema:
+        orig_suffix = src_filename[m_ema.start():]
+        return f"{lora_name}_step{step_num:06d}{orig_suffix}"
+    if "-comfy" in low_n or low_n.endswith("_comfy.safetensors"):
+        return f"{lora_name}_step{step_num:06d}-comfy.safetensors"
+    if "-lycoris" in low_n or low_n.endswith("_lycoris.safetensors"):
+        return f"{lora_name}_step{step_num:06d}-lycoris.safetensors"
+    return None
+
+
+def _copy_if_updated(src: str, dst: str) -> bool:
+    if not src or not os.path.isfile(src):
+        return False
+    try:
+        src_st = os.stat(src)
+        if src_st.st_size <= 0:
+            return False
+        if os.path.isfile(dst):
+            dst_st = os.stat(dst)
+            if dst_st.st_size == src_st.st_size and abs(dst_st.st_mtime - src_st.st_mtime) < 0.5:
+                return False
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+        return True
+    except OSError:
+        return False
+
+
+def _working_free_bytes() -> int:
+    try:
+        return int(shutil.disk_usage("/kaggle/working").free)
+    except Exception:
+        return 10 * (1024 ** 3)
+
+
+def _sync_cloud_lightweight_outputs(
+    run_lora_dir: str,
+    out_lora_dir: str,
+    lora_name: str,
+    include_step_checkpoints: bool = False,
+    quiet: bool = True,
+) -> tuple:
+    """只将轻量成品推理权重（-comfy/-lycoris/-power/-ema）、trainable、samples 与 metrics.jsonl 同步到 /kaggle/working/output。"""
+    if not run_lora_dir or not os.path.isdir(run_lora_dir):
+        return 0, 0
+    os.makedirs(out_lora_dir, exist_ok=True)
+    ckpt_archive_dir = os.path.join(out_lora_dir, "checkpoints")
+    run_ckpts_root = os.path.join(run_lora_dir, "checkpoints")
+
+    step_records = []
+    if os.path.isdir(run_ckpts_root):
+        for step_dir in sorted(glob.glob(os.path.join(run_ckpts_root, "step_*"))):
+            if not os.path.isdir(step_dir) or step_dir.endswith(".partial"):
+                continue
+            try:
+                s_num = _extract_ckpt_step(step_dir)
+                exp_dir = os.path.join(step_dir, "export")
+                comfy_f, lyco_f, ema_exports = None, None, []
+                if os.path.isdir(exp_dir):
+                    for sf in sorted(glob.glob(os.path.join(exp_dir, "*.safetensors"))):
+                        if not os.path.isfile(sf) or os.path.getsize(sf) <= 0:
+                            continue
+                        low_n = os.path.basename(sf).lower()
+                        if "-ema" in low_n or "-power" in low_n:
+                            ema_exports.append(sf)
+                        elif "-comfy" in low_n or low_n.endswith("_comfy.safetensors"):
+                            comfy_f = sf
+                        elif "-lycoris" in low_n or low_n.endswith("_lycoris.safetensors"):
+                            lyco_f = sf
+                train_f = os.path.join(step_dir, "trainable.safetensors")
+                train_f = train_f if (os.path.isfile(train_f) and os.path.getsize(train_f) > 0) else None
+                ref_f = comfy_f or lyco_f or (ema_exports[0] if ema_exports else None) or train_f
+                if ref_f and os.path.isfile(ref_f):
+                    step_records.append((s_num, os.path.getmtime(ref_f), comfy_f, lyco_f, train_f, ema_exports))
+                    if include_step_checkpoints and _working_free_bytes() > 3 * (1024 ** 3):
+                        for step_src in [x for x in (comfy_f, lyco_f, *ema_exports) if x]:
+                            arc_name = _format_step_adapter_name(os.path.basename(step_src), lora_name, s_num)
+                            if arc_name and _working_free_bytes() > 2 * (1024 ** 3):
+                                _copy_if_updated(step_src, os.path.join(ckpt_archive_dir, arc_name))
+            except OSError:
+                continue
+
+    final_exp_dir = os.path.join(run_lora_dir, "export")
+    if os.path.isdir(final_exp_dir):
+        f_comfy, f_lyco, f_ema_exports, f_step = None, None, [], 0
+        for sf in sorted(glob.glob(os.path.join(final_exp_dir, "*.safetensors"))):
+            try:
+                if not os.path.isfile(sf) or os.path.getsize(sf) <= 0:
                     continue
+                info = _inspect_safetensors(sf)
+                if info.get("step"):
+                    f_step = max(f_step, int(info["step"]))
                 low_n = os.path.basename(sf).lower()
                 if "-ema" in low_n or "-power" in low_n:
-                    ema_exports.append(sf)
+                    f_ema_exports.append(sf)
                 elif "-comfy" in low_n or low_n.endswith("_comfy.safetensors"):
-                    comfy_f = sf
+                    f_comfy = sf
                 elif "-lycoris" in low_n or low_n.endswith("_lycoris.safetensors"):
-                    lyco_f = sf
-        train_f = os.path.join(step_dir, "trainable.safetensors")
-        train_f = train_f if (os.path.isfile(train_f) and os.path.getsize(train_f) > 0) else None
-        ema_f = os.path.join(step_dir, "ema.safetensors")
-        ema_f = ema_f if (os.path.isfile(ema_f) and os.path.getsize(ema_f) > 0) else None
-        ref_f = comfy_f or lyco_f or train_f or ema_f
-        if ref_f:
-            step_records.append((s_num, os.path.getmtime(ref_f), step_dir, comfy_f, lyco_f, train_f, ema_f, ema_exports))
-            os.makedirs(ckpt_archive_dir, exist_ok=True)
-            if comfy_f:
-                shutil.copy2(comfy_f, os.path.join(ckpt_archive_dir, f"{args.lora_name}_step{s_num:06d}-comfy.safetensors"))
-            if lyco_f:
-                shutil.copy2(lyco_f, os.path.join(ckpt_archive_dir, f"{args.lora_name}_step{s_num:06d}-lycoris.safetensors"))
+                    f_lyco = sf
+            except OSError:
+                continue
+        ref_top = f_comfy or f_lyco or (f_ema_exports[0] if f_ema_exports else None)
+        if ref_top and os.path.isfile(ref_top):
+            step_records.append((f_step, os.path.getmtime(ref_top), f_comfy, f_lyco, None, f_ema_exports))
 
+    step_records.sort(key=lambda x: (x[0], x[1]))
+    actual_step = int(step_records[-1][0]) if step_records else 0
+
+    best_targets = {
+        f"{lora_name}-comfy.safetensors": None,
+        f"{lora_name}-lycoris.safetensors": None,
+        f"{lora_name}-trainable.safetensors": None,
+    }
+    latest_ema_adapters = []
+    for _sn, _mt, cf, lf, tf, ema_exps in step_records:
+        if cf:
+            best_targets[f"{lora_name}-comfy.safetensors"] = cf
+        if lf:
+            best_targets[f"{lora_name}-lycoris.safetensors"] = lf
+        if tf:
+            best_targets[f"{lora_name}-trainable.safetensors"] = tf
+        if ema_exps:
+            latest_ema_adapters = list(ema_exps)
+    for ema_sf in latest_ema_adapters:
+        best_targets[os.path.basename(ema_sf)] = ema_sf
+
+    synced_count = 0
+    for dest_name, src_sf in best_targets.items():
+        if src_sf and os.path.isfile(src_sf):
+            dest = os.path.join(out_lora_dir, dest_name)
+            changed = _copy_if_updated(src_sf, dest)
+            if changed and not quiet:
+                print(f" - Archiving {src_sf} -> {dest}")
+            if os.path.isfile(dest):
+                synced_count += 1
+
+    samples_src_dir = os.path.join(run_lora_dir, "samples")
+    if os.path.isdir(samples_src_dir):
+        for root_s, _, files_s in os.walk(samples_src_dir):
+            for fn_s in files_s:
+                if os.path.splitext(fn_s)[1].lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                    src_sp = os.path.join(root_s, fn_s)
+                    rel_sp = os.path.relpath(src_sp, samples_src_dir)
+                    _copy_if_updated(src_sp, os.path.join(out_lora_dir, "samples", rel_sp))
+
+    preferred_metrics = os.path.join(run_lora_dir, "metrics.jsonl")
+    if os.path.isfile(preferred_metrics):
+        _copy_if_updated(preferred_metrics, os.path.join(out_lora_dir, "metrics.jsonl"))
+        _copy_if_updated(preferred_metrics, "/kaggle/working/metrics.jsonl")
+
+    return synced_count, actual_step
+
+
+pause_signal_file = "/tmp/.pause_request"
+if os.path.exists(pause_signal_file):
+    try:
+        os.remove(pause_signal_file)
+    except Exception:
+        pass
+os.environ["KOHAKUMOSS_PAUSE_FILE"] = pause_signal_file
+
+max_run_min = max(0, int(getattr(args, "max_run_minutes", 540)))
+guard_stop, guard_state = _start_max_runtime_guard(max_run_min, pause_signal_file, SCRIPT_START_MONOTONIC)
+if max_run_min > 0:
+    print(f" [Auto-Save Guard] Enabled runtime budget guard: {max_run_min} minutes (auto-save & archive before Kaggle 12h limit).")
+
+sync_stop_evt = threading.Event()
+
+
+def _cloud_lightweight_sync_worker():
+    while not sync_stop_evt.wait(20.0):
+        try:
+            _sync_cloud_lightweight_outputs(
+                _resolve_run_lora_dir(),
+                output_lora_dir,
+                args.lora_name,
+                include_step_checkpoints=False,
+                quiet=True,
+            )
+        except Exception:
+            pass
+
+
+threading.Thread(target=_cloud_lightweight_sync_worker, daemon=True).start()
+
+print(f"\n>>> Starting {effective_steps}-step Deep LoRA Training Loop: '{args.lora_name}' (Mode={train_mode.upper()}, Variant={selected_variant.upper()}, VRAM={effective_preset}, Res={args.resolution})...")
+start_time = time.time()
+train_cmd = [
+    "kogine", "run", "scripts/train/moss.py",
+    "--config", f"configs/user/{args.lora_name}.py"
+]
+print("Executing command:", " ".join(train_cmd))
+try:
+    subprocess.run(train_cmd, check=True)
+finally:
+    guard_stop.set()
+    sync_stop_evt.set()
+elapsed = time.time() - start_time
+guard_note = " [Stopped gracefully by Auto-Save Guard]" if guard_state.get("triggered") else ""
+print(f" [OK] Core training completed in {elapsed / 60:.2f} minutes ({elapsed / max(1, effective_steps - resumed_step):.2f} s/step){guard_note}!")
+
+# 11. 归档轻量成品权重并按需保留最新无损续训断点（严防 20GB /kaggle/working 爆盘）
+print("\n>>> Locating and packaging lightweight .safetensors exports...")
+run_lora_dir = _resolve_run_lora_dir()
+run_ckpts_root = os.path.join(run_lora_dir, "checkpoints")
 final_exp_dir = os.path.join(run_lora_dir, "export")
-if os.path.isdir(final_exp_dir):
-    f_comfy, f_lyco, f_ema_exports, f_step = None, None, [], 0
-    for sf in sorted(glob.glob(os.path.join(final_exp_dir, "*.safetensors"))):
-        if os.path.getsize(sf) <= 0:
-            continue
-        info = _inspect_safetensors(sf)
-        if info.get("step"):
-            f_step = max(f_step, int(info["step"]))
-        low_n = os.path.basename(sf).lower()
-        if "-ema" in low_n or "-power" in low_n:
-            f_ema_exports.append(sf)
-        elif "-comfy" in low_n or low_n.endswith("_comfy.safetensors"):
-            f_comfy = sf
-        elif "-lycoris" in low_n or low_n.endswith("_lycoris.safetensors"):
-            f_lyco = sf
-    ref_top = f_comfy or f_lyco or (f_ema_exports[0] if f_ema_exports else None)
-    if ref_top:
-        step_records.append((f_step, os.path.getmtime(ref_top), "", f_comfy, f_lyco, None, None, f_ema_exports))
 
-step_records.sort(key=lambda x: (x[0], x[1]))
-
-best_targets = {
-    f"{args.lora_name}-comfy.safetensors": None,
-    f"{args.lora_name}-lycoris.safetensors": None,
-    f"{args.lora_name}-trainable.safetensors": None,
-    "ema.safetensors": None,
-}
-latest_ema_adapters = []
-for _sn, _mt, _sd, cf, lf, tf, ef, ema_exps in step_records:
-    if cf:
-        best_targets[f"{args.lora_name}-comfy.safetensors"] = cf
-    if lf:
-        best_targets[f"{args.lora_name}-lycoris.safetensors"] = lf
-    if tf:
-        best_targets[f"{args.lora_name}-trainable.safetensors"] = tf
-    if ef:
-        best_targets["ema.safetensors"] = ef
-    if ema_exps:
-        latest_ema_adapters = list(ema_exps)
-for ema_sf in latest_ema_adapters:
-    best_targets[os.path.basename(ema_sf)] = ema_sf
-
-copied_weights = 0
-for dest_name, src_sf in best_targets.items():
-    if src_sf and os.path.isfile(src_sf):
-        dest = os.path.join(output_lora_dir, dest_name)
-        print(f" - Archiving {src_sf} -> {dest}")
-        shutil.copy2(src_sf, dest)
-        copied_weights += 1
+copied_weights, actual_final_step = _sync_cloud_lightweight_outputs(
+    run_lora_dir,
+    output_lora_dir,
+    args.lora_name,
+    include_step_checkpoints=True,
+    quiet=False,
+)
 
 if copied_weights == 0:
-    fallback_sfs = glob.glob(f"{working_runs}/moss/{args.lora_name}/**/*.safetensors", recursive=True) + \
+    fallback_sfs = glob.glob(f"{runs_root}/moss/{args.lora_name}/**/*.safetensors", recursive=True) + \
                    glob.glob("/kaggle/working/runs/**/*.safetensors", recursive=True)
     fallback_sfs = [
         f for f in set(fallback_sfs)
         if "/tmp/models" not in f
+        and "ema_snapshots" not in f.replace("\\", "/").lower()
+        and os.path.isfile(f)
         and os.path.getsize(f) > 0
+        and not os.path.basename(f).lower().startswith("optim")
+        and os.path.basename(f).lower() != "ema.safetensors"
         and "moss_image" not in os.path.basename(f).lower()
         and "qwen" not in os.path.basename(f).lower()
         and "flux2" not in os.path.basename(f).lower()
@@ -2257,43 +2388,71 @@ if copied_weights == 0:
     fallback_sfs.sort(key=lambda x: os.path.getmtime(x))
     for sf in fallback_sfs:
         fname = os.path.basename(sf)
-        sf_lower = sf.lower()
-        if "-comfy" in sf_lower or fname.endswith("_comfy.safetensors"):
+        sf_lower = fname.lower()
+        if "-power" in sf_lower or "-ema" in sf_lower:
+            dest_name = fname
+        elif "-comfy" in sf_lower or sf_lower.endswith("_comfy.safetensors"):
             dest_name = f"{args.lora_name}-comfy.safetensors"
-        elif "-lycoris" in sf_lower or fname.endswith("_lycoris.safetensors"):
+        elif "-lycoris" in sf_lower or sf_lower.endswith("_lycoris.safetensors"):
             dest_name = f"{args.lora_name}-lycoris.safetensors"
-        elif fname == "trainable.safetensors":
+        elif sf_lower == "trainable.safetensors":
             dest_name = f"{args.lora_name}-trainable.safetensors"
         else:
-            dest_name = fname
+            continue
         dest = os.path.join(output_lora_dir, dest_name)
         print(f" - Archiving (fallback) {sf} -> {dest}")
         shutil.copy2(sf, dest)
 
-# 归档训练期采样预览图（若已开启 SAMPLE_EVERY）
-samples_src_dir = os.path.join(run_lora_dir, "samples")
-if os.path.isdir(samples_src_dir):
-    for root_s, _, files_s in os.walk(samples_src_dir):
-        for fn_s in files_s:
-            if os.path.splitext(fn_s)[1].lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                src_sp = os.path.join(root_s, fn_s)
-                rel_sp = os.path.relpath(src_sp, samples_src_dir)
-                dst_sp = os.path.join(output_lora_dir, "samples", rel_sp)
-                os.makedirs(os.path.dirname(dst_sp), exist_ok=True)
-                shutil.copy2(src_sp, dst_sp)
+metrics_out_path = os.path.join(output_lora_dir, "metrics.jsonl")
+if not os.path.isfile(metrics_out_path):
+    metrics_candidates = sorted(glob.glob(f"{runs_root}/**/metrics.jsonl", recursive=True))
+    if metrics_candidates:
+        _copy_if_updated(metrics_candidates[0], metrics_out_path)
+        _copy_if_updated(metrics_candidates[0], "/kaggle/working/metrics.jsonl")
+if os.path.isfile(metrics_out_path):
+    print(f" - Archiving metrics trace -> {metrics_out_path} & /kaggle/working/metrics.jsonl")
 
-# 归档训练指标 metrics.jsonl，供本地桌面 UI 直接加载绘出云端 Loss/EMA 收敛曲线
-metrics_candidates = []
-preferred_metrics = os.path.join(run_lora_dir, "metrics.jsonl")
-if os.path.isfile(preferred_metrics):
-    metrics_candidates.append(preferred_metrics)
-else:
-    metrics_candidates.extend(sorted(glob.glob(f"{working_runs}/**/metrics.jsonl", recursive=True)))
-if metrics_candidates:
-    src_metrics = metrics_candidates[0]
-    shutil.copy2(src_metrics, os.path.join(output_lora_dir, "metrics.jsonl"))
-    shutil.copy2(src_metrics, "/kaggle/working/metrics.jsonl")
-    print(f" - Archiving metrics trace -> {output_lora_dir}/metrics.jsonl & /kaggle/working/metrics.jsonl")
+stopped_early = bool(guard_state.get("triggered", False)) or (actual_final_step > 0 and actual_final_step < effective_steps)
+should_preserve_resume = bool(getattr(args, "keep_cloud_resume", False)) or stopped_early
+resume_preserved = False
+
+if should_preserve_resume and os.path.isdir(run_ckpts_root):
+    ckpt_dirs = sorted(
+        [
+            d for d in glob.glob(os.path.join(run_ckpts_root, "step_*"))
+            if os.path.isdir(d) and not d.endswith(".partial") and os.path.isfile(os.path.join(d, "state.json"))
+        ],
+        key=lambda d: (_extract_ckpt_step(d), os.path.getmtime(d)),
+    )
+    if ckpt_dirs:
+        latest_ckpt = ckpt_dirs[-1]
+        ckpt_bytes = 0
+        for r_c, dirs_c, files_c in os.walk(latest_ckpt):
+            if os.path.basename(r_c) == "export":
+                dirs_c[:] = []
+                continue
+            for fn_c in files_c:
+                fp_c = os.path.join(r_c, fn_c)
+                if os.path.isfile(fp_c):
+                    ckpt_bytes += os.path.getsize(fp_c)
+        free_b = _working_free_bytes()
+        if free_b > ckpt_bytes + 2 * (1024 ** 3):
+            dst_resume_step = os.path.join(working_resume_root, args.lora_name, os.path.basename(latest_ckpt))
+            if os.path.isdir(dst_resume_step):
+                shutil.rmtree(dst_resume_step, ignore_errors=True)
+            os.makedirs(os.path.dirname(dst_resume_step), exist_ok=True)
+            shutil.copytree(latest_ckpt, dst_resume_step, ignore=shutil.ignore_patterns("export"))
+            resume_preserved = True
+            reason_tag = "auto-save guard / early stop" if stopped_early else "--keep_cloud_resume"
+            print(
+                f" [Resume Preserved] Saved latest lossless checkpoint ({ckpt_bytes / (1024**2):.1f} MB) -> "
+                f"{dst_resume_step} (trigger: {reason_tag})"
+            )
+        else:
+            print(
+                f" [Resume Skip] Not enough free space in /kaggle/working ({free_b / (1024**3):.2f} GiB free vs "
+                f"{ckpt_bytes / (1024**3):.2f} GiB ckpt + 2 GiB buffer); skipped resume_latest copy to protect outputs."
+            )
 
 summary_data = {
     "lora_name": args.lora_name,
@@ -2301,7 +2460,10 @@ summary_data = {
     "train_mode": train_mode,
     "trigger_word": args.trigger_word if args.trigger_word else "(None)",
     "steps": effective_steps,
+    "actual_final_step": actual_final_step,
     "resumed_from_step": resumed_step,
+    "keep_cloud_resume": bool(getattr(args, "keep_cloud_resume", False)),
+    "resume_preserved": resume_preserved,
     "repeats": args.repeats,
     "epochs": args.epochs,
     "rank": args.rank,
@@ -2373,32 +2535,48 @@ summary_file = os.path.join(output_lora_dir, "training_summary.json")
 with open(summary_file, "w", encoding="utf-8") as sf:
     json.dump(summary_data, sf, indent=2, ensure_ascii=False)
 
-archive_path = f"/kaggle/working/{args.lora_name}_lora_results"
-shutil.make_archive(archive_path, 'zip', output_lora_dir)
-print(f"\nFinal archive created: {archive_path}.zip (Size: {os.path.getsize(archive_path + '.zip') / (1024**2):.2f} MB)")
+# 构建去重轻量化结果 ZIP（仅收纳顶层成品权重、training_summary.json、metrics.jsonl 与 samples/，绝不重复塞入 checkpoints/）
+archive_zip = f"/kaggle/working/{args.lora_name}_lora_results.zip"
+zip_entries = []
+for fn_top in sorted(os.listdir(output_lora_dir)):
+    fp_top = os.path.join(output_lora_dir, fn_top)
+    if os.path.isfile(fp_top):
+        zip_entries.append((fp_top, fn_top))
+samples_out_dir = os.path.join(output_lora_dir, "samples")
+if os.path.isdir(samples_out_dir):
+    for r_s, _, f_s in os.walk(samples_out_dir):
+        for fn_s in sorted(f_s):
+            fp_s = os.path.join(r_s, fn_s)
+            if os.path.isfile(fp_s):
+                zip_entries.append((fp_s, os.path.relpath(fp_s, output_lora_dir).replace("\\", "/")))
 
-# 清理 /kaggle/working/runs 冗余重复文件与大体积 optim.pt，防止拉回超时与 .kaggle-partial 断流
-if os.path.isdir(final_exp_dir):
-    shutil.rmtree(final_exp_dir, ignore_errors=True)
-if os.path.isdir(run_ckpts_root):
-    ckpt_dirs = sorted(
-        [d for d in glob.glob(os.path.join(run_ckpts_root, "step_*")) if os.path.isdir(d)],
-        key=lambda d: (_extract_ckpt_step(d), os.path.getmtime(d)),
+est_zip_bytes = sum(os.path.getsize(fp) for fp, _ in zip_entries)
+free_working_bytes = _working_free_bytes()
+if zip_entries and free_working_bytes > est_zip_bytes + 2 * (1024 ** 3):
+    with zipfile.ZipFile(archive_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src_f, arc_n in zip_entries:
+            zf.write(src_f, arc_n)
+    print(f"\nFinal archive created: {archive_zip} (Size: {os.path.getsize(archive_zip) / (1024**2):.2f} MB)")
+elif zip_entries:
+    print(
+        f"\n[Archive Guard] Low free space in /kaggle/working ({free_working_bytes / (1024**3):.2f} GiB free); "
+        f"skipped duplicate {os.path.basename(archive_zip)} (flat weights remain ready in {output_lora_dir})."
     )
-    if ckpt_dirs:
-        latest_ckpt_dir = ckpt_dirs[-1]
-        for old_dir in ckpt_dirs[:-1]:
+
+# 兼容清理历史遗留的 /kaggle/working/runs 冗余大状态目录
+legacy_working_runs = "/kaggle/working/runs"
+if os.path.isdir(legacy_working_runs) and not os.path.islink(legacy_working_runs):
+    for heavy_root in glob.glob(os.path.join(legacy_working_runs, "moss", "*", "checkpoints")):
+        ckpt_dirs = sorted(
+            [d for d in glob.glob(os.path.join(heavy_root, "step_*")) if os.path.isdir(d)],
+            key=lambda d: (_extract_ckpt_step(d), os.path.getmtime(d)),
+        )
+        for old_dir in ckpt_dirs:
             shutil.rmtree(old_dir, ignore_errors=True)
-        for heavy_name in ("optim.pt", "export"):
-            heavy_p = os.path.join(latest_ckpt_dir, heavy_name)
-            if os.path.isdir(heavy_p):
-                shutil.rmtree(heavy_p, ignore_errors=True)
-            elif os.path.isfile(heavy_p):
-                try:
-                    os.remove(heavy_p)
-                except OSError:
-                    pass
-        print(f"Pruned bloated working runs; kept latest resume checkpoint: {os.path.basename(latest_ckpt_dir)} (state.json + trainable.safetensors)")
+    for extra_heavy in glob.glob(os.path.join(legacy_working_runs, "moss", "*", "ema_snapshots")):
+        shutil.rmtree(extra_heavy, ignore_errors=True)
+    for extra_exp in glob.glob(os.path.join(legacy_working_runs, "moss", "*", "export")):
+        shutil.rmtree(extra_exp, ignore_errors=True)
 print("=" * 75)
 print(f">>> MOSS-Image Deep LoRA Training '{args.lora_name}' Finished Successfully! <<<")
 print("=" * 75)

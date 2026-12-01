@@ -1,6 +1,8 @@
 param (
     [string]$Kernel = "",
-    [string]$OutputDir = "$PSScriptRoot\..\output"
+    [string]$OutputDir = "$PSScriptRoot\..\output",
+    [ValidateSet("comfy", "all_exports", "full")]
+    [string]$Scope = "comfy"
 )
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -24,12 +26,25 @@ if (-not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 }
 
-kaggle kernels output $Kernel -p "$OutputDir"
+$pattern = $null
+if ($Scope -eq "comfy") {
+    $pattern = "^(?!.*(?:^|/)(?:checkpoints|resume_latest|ema_snapshots)/).*(?:[-_]comfy\.safetensors$|metrics\.jsonl$|training_summary\.json$|/samples/[^/]+\.(?:png|jpe?g|webp)$)"
+} elseif ($Scope -eq "all_exports") {
+    $pattern = "^(?!.*(?:^|/)(?:resume_latest|ema_snapshots)/).*(?:(?:[-_](?:comfy|lycoris))\.safetensors$|metrics\.jsonl$|training_summary\.json$|/samples/[^/]+\.(?:png|jpe?g|webp)$)"
+}
+
+if ($pattern) {
+    Write-Host "Using selective pull scope '$Scope' (--file-pattern enabled)..." -ForegroundColor DarkCyan
+    kaggle kernels output $Kernel -p "$OutputDir" --force --page-size 200 --file-pattern "$pattern"
+} else {
+    Write-Host "Using full pull scope (downloading all output files)..." -ForegroundColor Yellow
+    kaggle kernels output $Kernel -p "$OutputDir" --force --page-size 200
+}
 
 if ($LASTEXITCODE -eq 0) {
-    Write-Host "`nWeights downloaded successfully to: $OutputDir (ZIP contains .safetensors + training_summary.json + metrics.jsonl)" -ForegroundColor Green
+    Write-Host "`nWeights downloaded successfully to: $OutputDir (Scope=$Scope)" -ForegroundColor Green
     Get-ChildItem -Recurse -Path "$OutputDir" -Filter "*.safetensors" | Select-Object Name, Length, LastWriteTime
     Get-ChildItem -Recurse -Path "$OutputDir" -Filter "metrics.jsonl" | Select-Object Name, Length, LastWriteTime
 } else {
-    Write-Host "`nFailed to download kernel output. Ensure kernel status is COMPLETE." -ForegroundColor Red
+    Write-Host "`nFailed to download kernel output. Ensure kernel status is COMPLETE (or retry with -Scope full)." -ForegroundColor Red
 }

@@ -387,6 +387,13 @@ class ModernLocalTrainerGUI:
         self.var_kaggle_max_run_min = tk.StringVar(
             value=str(saved_cfg.get("kaggle_max_run_min", "540") or "540").strip()
         )
+        self.var_kaggle_keep_resume = tk.BooleanVar(
+            value=bool(saved_cfg.get("kaggle_keep_resume", False))
+        )
+        ps_init = str(saved_cfg.get("kaggle_pull_scope", "comfy") or "comfy").strip().lower()
+        if ps_init not in ("comfy", "all_exports", "full"):
+            ps_init = "comfy"
+        self.var_kaggle_pull_scope = tk.StringVar(value=ps_init)
         tc_init = str(saved_cfg.get("target_compute", "local") or "local").strip().lower()
         if tc_init not in ("local", "kaggle_t4x2", "kaggle_t4x1"):
             tc_init = "local"
@@ -801,6 +808,8 @@ class ModernLocalTrainerGUI:
             "r2_prefix": self.var_r2_prefix.get().strip(),
             "r2_access_key_id": self.var_r2_access_key_id.get().strip(),
             "kaggle_max_run_min": self.var_kaggle_max_run_min.get().strip() or "540",
+            "kaggle_keep_resume": bool(self.var_kaggle_keep_resume.get()),
+            "kaggle_pull_scope": (self.var_kaggle_pull_scope.get().strip().lower() or "comfy"),
             "target_compute": self.var_target_compute.get().strip().lower() or "local",
             "manual_img_count": self.var_manual_img_count.get().strip(),
             "train_python": self.var_train_python.get().strip(),
@@ -2729,6 +2738,7 @@ class ModernLocalTrainerGUI:
             "variant": self.var_kaggle_variant.get().strip() or "heal",
             "base_quant": self.var_kaggle_base_quant.get().strip() or "auto",
             "max_run_minutes": self._parse_max_run_minutes(),
+            "keep_cloud_resume": bool(self.var_kaggle_keep_resume.get()),
             "dataset_source": src,
         }
         if src == "hf":
@@ -3932,6 +3942,10 @@ class ModernLocalTrainerGUI:
         output_dir = self.var_output_dir.get().strip() or str((PROJECT_ROOT / "output").resolve())
         comfy_dir = self.var_comfy_dir.get().strip()
         copy_comfy = bool(self.var_copy_comfy.get())
+        pull_scope = self.var_kaggle_pull_scope.get().strip().lower() or "comfy"
+        if pull_scope not in ("comfy", "all_exports", "full"):
+            pull_scope = "comfy"
+        scope_label = {"comfy": "仅最终 ComfyUI 成品", "all_exports": "全部导出权重", "full": "完整原始输出"}.get(pull_scope, pull_scope)
         self.save_local_config()
 
         def _worker():
@@ -3944,6 +3958,7 @@ class ModernLocalTrainerGUI:
                 copy_to_comfy=copy_comfy,
                 cli_info=self._kaggle_cli_info,
                 on_log=log_cb,
+                pull_scope=pull_scope,
             )
             if not res.get("ok"):
                 err = res.get("error", "拉回失败，请先点击【刷新云端状态】确认云端任务是否显示 COMPLETE。")
@@ -3954,20 +3969,20 @@ class ModernLocalTrainerGUI:
             def _on_ok():
                 warn_line = f"\n\n{res['partial_warning']}" if res.get("partial_warning") else ""
                 status_prefix = "🟡 已恢复拉回" if res.get("partial_warning") else "🟢 已成功拉回"
-                self.var_cloud_job_status.set(f"{status_prefix} {len(res['safetensors'])} 个权重至 {res['output_dir']}")
+                self.var_cloud_job_status.set(f"{status_prefix} {len(res['safetensors'])} 个权重 [{scope_label}] 至 {res['output_dir']}")
                 if res.get("metrics_path"):
                     self.monitor.load_metrics_from_path(Path(res["metrics_path"]), label=f"云端 {lora_name}", silent=False)
                 comfy_note = f"\n已自动同步 ComfyUI loras：{len(res['comfy_synced'])} 个文件" if res["comfy_synced"] else ""
                 messagebox.showinfo(
                     "🎉 云端成品拉回成功！",
-                    f"已完成解压并归档至：\n{res['output_dir']}\n\n"
+                    f"已完成按需拉取（{scope_label}）并归档至：\n{res['output_dir']}\n\n"
                     f"权重文件数：{len(res['safetensors'])} 个{comfy_note}\n"
                     f"{'已同步在右侧绘出云端 Loss 收敛曲线！' if res.get('metrics_path') else ''}{warn_line}",
                 )
 
             self._enqueue_ui(_on_ok)
 
-        self._run_cloud_worker(f"⏳ 正在拉回并解压 {kn_id} 成果...", _worker)
+        self._run_cloud_worker(f"⏳ 正在按需拉回并解压 {kn_id} ({scope_label})...", _worker)
 
     def cloud_export_manual_bundle(self):
         src = self._cloud_source()
@@ -4249,7 +4264,8 @@ class ModernLocalTrainerGUI:
             self.var_kaggle_dataset_source, self.var_external_dataset_url, self.var_hf_dataset_repo,
             self.var_hf_dataset_subdir, self.var_hf_upload_local, self.var_r2_account_id,
             self.var_r2_bucket, self.var_r2_prefix, self.var_r2_access_key_id,
-            self.var_kaggle_max_run_min, self.var_target_compute, self.var_manual_img_count,
+            self.var_kaggle_max_run_min, self.var_kaggle_keep_resume, self.var_kaggle_pull_scope,
+            self.var_target_compute, self.var_manual_img_count,
         ]
         for var in tracked_vars:
             var.trace_add("write", lambda *_: self._schedule_dirty_check())
@@ -4635,6 +4651,9 @@ class ModernLocalTrainerGUI:
             if clear_ephemeral_r2_url:
                 self.var_r2_dataset_url.set("")
             self.var_kaggle_max_run_min.set(clean_cfg.get("kaggle_max_run_min", "540") or "540")
+            self.var_kaggle_keep_resume.set(bool(clean_cfg.get("kaggle_keep_resume", False)))
+            p_scope = str(clean_cfg.get("kaggle_pull_scope", "comfy") or "comfy").strip().lower()
+            self.var_kaggle_pull_scope.set(p_scope if p_scope in ("comfy", "all_exports", "full") else "comfy")
             self.var_target_compute.set(clean_cfg.get("target_compute", "local"))
             self.var_manual_img_count.set(clean_cfg.get("manual_img_count", ""))
         finally:

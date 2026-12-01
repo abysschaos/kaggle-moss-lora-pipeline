@@ -18,7 +18,7 @@ $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 
-$appVersion = "1.10.2"
+$appVersion = "1.10.3"
 $versionFile = Join-Path $projectRoot "VERSION"
 if (Test-Path $versionFile) {
     $rawVer = (Get-Content $versionFile -Raw -Encoding UTF8).Trim()

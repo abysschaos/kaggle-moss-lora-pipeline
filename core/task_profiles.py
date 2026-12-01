@@ -80,6 +80,7 @@ _BOOL_KEYS = frozenset(
         "flip",
         "int8_compute",
         "hf_upload_local",
+        "kaggle_keep_resume",
     }
 )
 
@@ -133,6 +134,8 @@ _BASE_CONFIG_DEFAULTS = {
     "r2_prefix": "moss-datasets",
     "r2_access_key_id": "",
     "kaggle_max_run_min": "540",
+    "kaggle_keep_resume": False,
+    "kaggle_pull_scope": "comfy",
     "target_compute": "local",
     "manual_img_count": "",
     **ADVANCED_DEFAULTS,
@@ -284,6 +287,8 @@ def sanitize_profile_config(raw_cfg: dict, *, portable: bool = False) -> dict:
 
     if not merged.get("kaggle_max_run_min"):
         merged["kaggle_max_run_min"] = "540"
+    pscope = str(merged.get("kaggle_pull_scope", "comfy") or "comfy").strip().lower()
+    merged["kaggle_pull_scope"] = pscope if pscope in ("comfy", "all_exports", "full") else "comfy"
     if not merged.get("lora_name"):
         merged["lora_name"] = "my_moss_lora"
 

@@ -32,6 +32,28 @@ KAGGLE_ACCELERATORS = [
     ("default_gpu", "⚡ 单卡默认 GPU"),
     ("NvidiaTeslaP100", "⚠️ P100 (sm60 旧架构，可能不兼容)"),
 ]
+KAGGLE_PULL_SCOPES = ("comfy", "all_exports", "full")
+
+
+def build_kaggle_pull_file_pattern(pull_scope: str) -> str | None:
+    """生成 kaggle kernels output --file-pattern 正则，仅按需下载目标成品，避开数 GB 断点与快照。"""
+    scope = str(pull_scope or "comfy").strip().lower()
+    if scope == "comfy":
+        return (
+            r"^(?!.*(?:^|/)(?:checkpoints|resume_latest|ema_snapshots)/)"
+            r".*(?:[-_]comfy\.safetensors$|metrics\.jsonl$|training_summary\.json$|/samples/[^/]+\.(?:png|jpe?g|webp)$)"
+        )
+    if scope == "comfy_with_checkpoints":
+        return (
+            r"^(?!.*(?:^|/)(?:resume_latest|ema_snapshots)/)"
+            r".*(?:[-_]comfy\.safetensors$|metrics\.jsonl$|training_summary\.json$|/samples/[^/]+\.(?:png|jpe?g|webp)$)"
+        )
+    if scope == "all_exports":
+        return (
+            r"^(?!.*(?:^|/)(?:resume_latest|ema_snapshots)/)"
+            r".*(?:(?:[-_](?:comfy|lycoris))\.safetensors$|metrics\.jsonl$|training_summary\.json$|/samples/[^/]+\.(?:png|jpe?g|webp)$)"
+        )
+    return None
 
 
 def get_kaggle_json_path() -> Path:
@@ -704,6 +726,7 @@ def build_cloud_config_payload(cleaned_params: dict, cloud_opts: dict = None) ->
         "max_tokens": 0,
         "train_mode": "fresh",
         "max_run_minutes": max_run_minutes,
+        "keep_cloud_resume": bool(opts.get("keep_cloud_resume", False)),
     }
 
     ds_source = str(opts.get("dataset_source", "local") or "local").strip().lower()
@@ -3023,7 +3046,7 @@ def _clean_partial_and_empty_downloads(dl_path: Path, protect_dir: Path) -> int:
 
 
 def _prune_kaggle_download_cache(dl_path: Path, protect_dir: Path, on_log=None) -> int:
-    """在成品完整归档至 output/<lora_name>/ 后，自动精简 dl_path 下的冗余 ZIP、重复 output 与旧检查点 optim.pt。"""
+    """在成品完整归档至 output/<lora_name>/ 后，自动精简 dl_path 下的冗余 ZIP、重复 output、ema_snapshots 与大体积优化器状态。"""
     freed_bytes = 0
 
     def _rm_file(p: Path):
@@ -3055,8 +3078,15 @@ def _prune_kaggle_download_cache(dl_path: Path, protect_dir: Path, on_log=None) 
     if out_dup.is_dir():
         _rm_dir(out_dup)
 
+    resume_dup = dl_path / "resume_latest"
+    if resume_dup.is_dir():
+        _rm_dir(resume_dup)
+
     runs_root = dl_path / "runs"
     if runs_root.is_dir():
+        for snap_dir in list(runs_root.rglob("ema_snapshots")):
+            if snap_dir.is_dir():
+                _rm_dir(snap_dir)
         for exp_dir in list(runs_root.rglob("export")):
             if exp_dir.is_dir():
                 _rm_dir(exp_dir)
@@ -3069,13 +3099,47 @@ def _prune_kaggle_download_cache(dl_path: Path, protect_dir: Path, on_log=None) 
                 latest_step = step_dirs[-1]
                 for old_step in step_dirs[:-1]:
                     _rm_dir(old_step)
-                optim_f = latest_step / "optim.pt"
-                if optim_f.is_file():
-                    _rm_file(optim_f)
+                for heavy_name in ("optim.pt", "optim.safetensors", "ema.safetensors"):
+                    heavy_f = latest_step / heavy_name
+                    if heavy_f.is_file():
+                        _rm_file(heavy_f)
+                for heavy_glob in ("optim*.safetensors", "optim*.pt", "rng_*.pt", "rng_*.safetensors"):
+                    for hf in list(latest_step.glob(heavy_glob)):
+                        _rm_file(hf)
 
     if on_log and freed_bytes > 0:
         on_log(f"[自动精简] 已清理冗余云端过程副本，释放 {freed_bytes / (1024**2):.1f} MB（已保留最新步数断点 state.json + trainable.safetensors）。\n")
     return freed_bytes
+
+
+def _classify_kaggle_adapter_dest_name(filename: str, lora_name: str, step_num: int = 0) -> str | None:
+    """将云端导出的各类 .safetensors 规范化为互不覆盖的目标文件名；内部优化器/EMA状态返回 None 予以过滤。"""
+    lname = str(filename or "").lower()
+    if not lname.endswith(".safetensors"):
+        return None
+    if (
+        lname == "ema.safetensors"
+        or lname.startswith("optim")
+        or lname.startswith("rng_")
+        or lname.endswith("_optim.safetensors")
+    ):
+        return None
+    if lname == "trainable.safetensors" or lname.endswith("-trainable.safetensors"):
+        return None if step_num > 0 else f"{lora_name}-trainable.safetensors"
+
+    m_ema = re.search(r"-(?:power|ema)[^/\\]*\.safetensors$", lname)
+    if m_ema:
+        orig_suffix = filename[m_ema.start():]
+        if step_num > 0:
+            return f"{lora_name}_step{step_num:06d}{orig_suffix}"
+        return f"{lora_name}{orig_suffix}"
+
+    stem_low = Path(lname).stem
+    if "-comfy" in lname or stem_low.endswith("_comfy"):
+        return f"{lora_name}_step{step_num:06d}-comfy.safetensors" if step_num > 0 else f"{lora_name}-comfy.safetensors"
+    if "-lycoris" in lname or stem_low.endswith("_lycoris"):
+        return f"{lora_name}_step{step_num:06d}-lycoris.safetensors" if step_num > 0 else f"{lora_name}-lycoris.safetensors"
+    return None
 
 
 def extract_kaggle_outputs_from_dir(
@@ -3098,7 +3162,7 @@ def extract_kaggle_outputs_from_dir(
         _clean_partial_and_empty_downloads(dl_path, lora_out_dir)
 
     extracted_files = []
-    # 1. 先整理散落文件（严格过滤 0 字节，并按 (is_in_output_dir, step_num, mtime) 升序让最新步数覆盖旧步数）
+    # 1. 先整理散落文件（严格过滤 0 字节及内部状态文件，保留独立 Power EMA 后缀并按最新步数覆盖旧步数）
     main_candidates = []
     for extra in sorted(dl_path.rglob("*")) if dl_path.exists() else []:
         if not extra.is_file() or _is_under_dir(extra, lora_out_dir):
@@ -3108,6 +3172,10 @@ def extract_kaggle_outputs_from_dir(
             continue
         if "moss_image" in lname or "qwen" in lname or "flux2" in lname:
             continue
+        rel_parts = extra.relative_to(dl_path).parts
+        rel_lower = [p.lower() for p in rel_parts]
+        if "ema_snapshots" in rel_lower or "resume_latest" in rel_lower:
+            continue
         try:
             fsize = extra.stat().st_size
             fmtime = extra.stat().st_mtime
@@ -3116,8 +3184,6 @@ def extract_kaggle_outputs_from_dir(
         if fsize <= 0:
             continue
 
-        rel_parts = extra.relative_to(dl_path).parts
-        rel_lower = [p.lower() for p in rel_parts]
         in_checkpoints_tree = "checkpoints" in rel_lower
 
         if in_checkpoints_tree and extra.suffix.lower() == ".safetensors":
@@ -3128,29 +3194,25 @@ def extract_kaggle_outputs_from_dir(
                 extracted_files.append(dst_ck)
                 continue
             step_n = _extract_step_num_from_path(extra)
-            if step_n > 0 and ("-comfy" in lname or extra.stem.lower().endswith("_comfy")):
-                ckpt_archive_dir.mkdir(parents=True, exist_ok=True)
-                dst_ck = ckpt_archive_dir / f"{lora_name}_step{step_n:06d}-comfy.safetensors"
-                shutil.copy2(extra, dst_ck)
-                extracted_files.append(dst_ck)
-            elif step_n > 0 and ("-lycoris" in lname or extra.stem.lower().endswith("_lycoris")):
-                ckpt_archive_dir.mkdir(parents=True, exist_ok=True)
-                dst_ck = ckpt_archive_dir / f"{lora_name}_step{step_n:06d}-lycoris.safetensors"
-                shutil.copy2(extra, dst_ck)
-                extracted_files.append(dst_ck)
+            if step_n > 0:
+                step_dst_name = _classify_kaggle_adapter_dest_name(extra.name, lora_name, step_num=step_n)
+                if step_dst_name:
+                    ckpt_archive_dir.mkdir(parents=True, exist_ok=True)
+                    dst_ck = ckpt_archive_dir / step_dst_name
+                    shutil.copy2(extra, dst_ck)
+                    extracted_files.append(dst_ck)
 
-        if extra.suffix.lower() == ".safetensors" or lname in ("training_summary.json", "metrics.jsonl"):
-            if lname == "trainable.safetensors":
-                dst_name = f"{lora_name}-trainable.safetensors"
-            elif "-comfy" in lname or extra.stem.lower().endswith("_comfy"):
-                dst_name = f"{lora_name}-comfy.safetensors"
-            elif "-lycoris" in lname or extra.stem.lower().endswith("_lycoris"):
-                dst_name = f"{lora_name}-lycoris.safetensors"
-            else:
-                dst_name = extra.name
+        if extra.suffix.lower() == ".safetensors":
+            dst_name = _classify_kaggle_adapter_dest_name(extra.name, lora_name, step_num=0)
+            if not dst_name:
+                continue
             is_in_output_dir = 1 if (rel_lower and rel_lower[0] == "output") else 0
             step_num = _extract_step_num_from_path(extra)
             main_candidates.append((is_in_output_dir, step_num, fmtime, extra, dst_name))
+        elif lname in ("training_summary.json", "metrics.jsonl"):
+            is_in_output_dir = 1 if (rel_lower and rel_lower[0] == "output") else 0
+            step_num = _extract_step_num_from_path(extra)
+            main_candidates.append((is_in_output_dir, step_num, fmtime, extra, extra.name))
 
     main_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     for _in_out, _step, _mt, src_file, dst_name in main_candidates:
@@ -3176,14 +3238,24 @@ def extract_kaggle_outputs_from_dir(
             loras_root = comfy_base / "models" / "loras" if (comfy_base / "models").is_dir() else comfy_base / "loras"
             target_comfy_dir = loras_root / lora_name
             target_comfy_dir.mkdir(parents=True, exist_ok=True)
-            for sf in sorted(lora_out_dir.glob("*.safetensors")):
+            top_sfs = sorted(lora_out_dir.glob("*.safetensors"))
+            has_comfy_variant = any(
+                (not sf.name.lower().endswith("-trainable.safetensors"))
+                and ("-comfy" in sf.name.lower() or "_comfy" in sf.name.lower())
+                for sf in top_sfs
+            )
+            for sf in top_sfs:
                 sl = sf.name.lower()
-                if sl.endswith("-trainable.safetensors") or sl == "ema.safetensors":
+                if sl.endswith("-trainable.safetensors") or sl == "ema.safetensors" or sl.startswith("optim"):
                     continue
-                if "-comfy" in sl or "_comfy" in sl or "-lycoris" in sl or "_lycoris" in sl:
-                    dst_c = target_comfy_dir / sf.name
-                    shutil.copy2(sf, dst_c)
-                    comfy_synced.append(str(dst_c))
+                if has_comfy_variant:
+                    if not ("-comfy" in sl or "_comfy" in sl):
+                        continue
+                elif not ("-lycoris" in sl or "_lycoris" in sl):
+                    continue
+                dst_c = target_comfy_dir / sf.name
+                shutil.copy2(sf, dst_c)
+                comfy_synced.append(str(dst_c))
 
     metrics_candidates = list(lora_out_dir.rglob("metrics.jsonl"))
     metrics_path = str(metrics_candidates[0]) if metrics_candidates else ""
@@ -3212,18 +3284,37 @@ def pull_and_extract_kaggle_outputs(
     cli_info: dict = None,
     kaggle_json_path: Path = None,
     on_log=None,
+    pull_scope: str = "comfy",
 ) -> dict:
-    """调用 Kaggle CLI 拉回云端内核产出并自动解压、同步 ComfyUI 与定位 Loss 指标文件（支持断流自愈）。"""
+    """调用 Kaggle CLI 按需精准拉回云端成品权重（避开数 GB 断点/快照），支持断流自愈与旧版任务回退。"""
     cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
     if not cli.get("found"):
         return {"ok": False, "error": "未找到 Kaggle CLI。"}
 
     dl_dir = PROJECT_ROOT / "workspace" / "kaggle_outputs" / lora_name
     dl_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [*cli["cmd"], "kernels", "output", kernel_id, "-p", str(dl_dir), "--force"]
-    if on_log:
-        on_log(f"[Kaggle 拉回] 正在下载 {kernel_id} 云端产物到 {dl_dir}...\n")
-    rc, out = _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log, env=_build_kaggle_env(kaggle_json_path))
+    scope = str(pull_scope or "comfy").strip().lower()
+    if scope not in KAGGLE_PULL_SCOPES:
+        scope = "comfy"
+    env = _build_kaggle_env(kaggle_json_path)
+
+    def _invoke_output(pattern: str | None, use_paging_flags: bool = True) -> tuple:
+        cmd = [*cli["cmd"], "kernels", "output", kernel_id, "-p", str(dl_dir), "--force"]
+        if use_paging_flags:
+            cmd.extend(["--page-size", "200"])
+            if pattern:
+                cmd.extend(["--file-pattern", pattern])
+        if on_log:
+            pat_desc = f"过滤规则={scope}" if (use_paging_flags and pattern) else "全量输出"
+            on_log(f"[Kaggle 拉回] 正在下载 {kernel_id} 云端产物 ({pat_desc}) 到 {dl_dir}...\n")
+        return _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log, env=env)
+
+    pattern = build_kaggle_pull_file_pattern(scope)
+    rc, out = _invoke_output(pattern, use_paging_flags=bool(pattern))
+    if rc != 0 and pattern and ("unrecognized arguments" in (out or "").lower() or "--file-pattern" in (out or "")):
+        if on_log:
+            on_log("[Kaggle 拉回] 检测到旧版 Kaggle CLI 不支持 --file-pattern，正在自动回退兼容拉取模式...\n")
+        rc, out = _invoke_output(None, use_paging_flags=False)
 
     res = extract_kaggle_outputs_from_dir(
         dl_dir,
@@ -3233,6 +3324,37 @@ def pull_and_extract_kaggle_outputs(
         copy_to_comfy=copy_to_comfy,
         on_log=on_log,
     )
+
+    if rc == 0 and not res.get("ok") and scope == "comfy":
+        ckpt_pat = build_kaggle_pull_file_pattern("comfy_with_checkpoints")
+        if on_log:
+            on_log("[Kaggle 拉回] 顶层输出目录未找到 ComfyUI 成品，正在回退检索云端 checkpoints/step_*/export/ ...\n")
+        rc, out = _invoke_output(ckpt_pat, use_paging_flags=True)
+        if rc == 0:
+            res = extract_kaggle_outputs_from_dir(
+                dl_dir,
+                lora_name=lora_name,
+                output_dir=output_dir,
+                comfy_models_dir=comfy_models_dir,
+                copy_to_comfy=copy_to_comfy,
+                on_log=on_log,
+            )
+
+    if rc == 0 and not res.get("ok") and scope in ("comfy", "all_exports"):
+        legacy_pat = r"(?:[-_](?:comfy|lycoris)\.safetensors$|\.zip$|metrics\.jsonl$|training_summary\.json$)"
+        if on_log:
+            on_log("[Kaggle 拉回] 未发现匹配的散落成品，正在回退尝试旧版聚合 ZIP / LyCORIS 输出...\n")
+        rc, out = _invoke_output(legacy_pat, use_paging_flags=True)
+        if rc == 0:
+            res = extract_kaggle_outputs_from_dir(
+                dl_dir,
+                lora_name=lora_name,
+                output_dir=output_dir,
+                comfy_models_dir=comfy_models_dir,
+                copy_to_comfy=copy_to_comfy,
+                on_log=on_log,
+            )
+
     if rc != 0:
         if res.get("ok"):
             warn_msg = (
@@ -3246,7 +3368,7 @@ def pull_and_extract_kaggle_outputs(
         return {"ok": False, "error": f"下载云端输出失败 (Exit={rc})：\n{out[-300:]}"}
 
     if not res.get("ok"):
-        res["error"] = "下载成功但未在云端输出中找到 LoRA 权重文件，请确认训练是否完整结束。"
+        res["error"] = "下载成功但未在云端输出中找到匹配的 LoRA 权重文件，请确认训练是否已写出成品或尝试切换【完整原始输出】。"
     return res
 
 
@@ -3332,6 +3454,7 @@ def _build_configured_notebook_json(template_ipynb: Path, payload: dict, raw_par
         "HF_DATASET_REVISION": repr(payload.get("hf_dataset_revision", "main")),
         "DATASET_URL": repr(payload.get("dataset_url", "")),
         "MAX_RUN_MINUTES": repr(payload.get("max_run_minutes", 540)),
+        "KEEP_CLOUD_RESUME": repr(bool(payload.get("keep_cloud_resume", False))),
     }
 
     for cell in nb.get("cells", []):

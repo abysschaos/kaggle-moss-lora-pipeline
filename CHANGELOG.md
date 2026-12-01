@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.3] - 2026-12-01
+
+### Added
+- **云端“按需保留最新 1 份无损续训断点”与按需精准拉回范围选择器（[`train_moss.py`](train_moss.py) / [`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`ui/tab_cloud.py`](ui/tab_cloud.py) / [`ui/app.py`](ui/app.py) / [`core/task_profiles.py`](core/task_profiles.py) / [`scripts/pull_weights.ps1`](scripts/pull_weights.ps1) / [`notebooks/kaggle_moss_lora_training.ipynb`](notebooks/kaggle_moss_lora_training.ipynb)）**：
+  - Cloud CLI / Notebook / Tab 4 控台新增 **`--keep_cloud_resume`（完工保留最新 1 份续训断点）**：日常跑完 100% 时仅产出轻量成品，而在触发 `--max_run_minutes` 超时守卫或手动勾选开启时，自动将最新 1 份完整无损断点归档至 `/kaggle/working/resume_latest/`（前置剩余空间安全校验），兼顾跨会话无损 `resume` 与 20 GB 配额安全；
+  - 新增 **`pull_scope`（`comfy` / `all_exports` / `full`）** 精准过滤拉回，调用 `kaggle kernels output --page-size 200 --file-pattern` 默认仅下载最终 ComfyUI 成品、`metrics.jsonl`、`training_summary.json` 与预览图，避开数 GB `optim`/`ema`/`ema_snapshots` 无用垃圾（对旧版无顶层输出的任务与不支持 `--file-pattern` 的旧 CLI 自动两级回退兼容）。
+
+### Changed
+- **云端冷热存储分离、双轨防冗余存盘与 Hugging Face Xet 高速下载升级（[`train_moss.py`](train_moss.py) / [`train_local.py`](train_local.py)）**：
+  - 废除 `/tmp/KohakuMossTrainer/runs -> /kaggle/working/runs` 软链接：训练期含数 GB 优化器状态与无限追加 `ema_snapshots/` 的 `runs/` 全程留在 60 GB+ 的 `/tmp`，每 20 秒后台轻量同步线程仅把最终成品与 `metrics.jsonl` 增量同步至 `/kaggle/working/output/`，彻底根治满秩 `LoKr` + 双尺度 `Power EMA` 在 20 GB 配额盘尾部触发 `[Errno 28] No space left on device`；打包 `{lora_name}_lora_results.zip` 自动跳过重复中间 `checkpoints/` 并增加剩余空间防爆守卫；
+  - 将云端与本地双轨生成的训练配置统一收紧为 **`SAVE_MINUTES = 0`** 与 **`KEEP_LAST = 2`**（消除 25 分钟定时存盘与 `SAVE_EVERY` 撞车导致的同一步数重复写盘停顿，并压降 60% 磁盘峰值）；
+  - 将 `train_moss.py` 中已废弃的 `HF_HUB_ENABLE_HF_TRANSFER=1` 升级为官方现代 **`HF_XET_HIGH_PERFORMANCE=1`** 并移除 `hf-transfer` 冗余包安装，消除刷屏 `FutureWarning` 并恢复 Xet 满速并发。
+
+### Fixed
+- **修复云端/本地 Power EMA 权重互相覆盖、内部状态泄漏与 ComfyUI 同步冗余问题（[`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`train_local.py`](train_local.py) / [`tests/test_external_url_flow.py`](tests/test_external_url_flow.py) / [`tests/test_presets_and_math.py`](tests/test_presets_and_math.py)）**：
+  - 修复 `extract_kaggle_outputs_from_dir` 将 `-power0.05-comfy`、`-power0.1-comfy` 与原版 `-comfy` 统一覆写为同名文件及误拷贝 `ema.safetensors` / `optim*` / `ema_snapshots` 的缺陷，完整保留各 EMA 变体（含中间 `checkpoints/` 阶段存档）；
+  - 双轨 `copy_to_comfy` 同步至 `ComfyUI/models/loras/` 时，若存在 `-comfy` 权重则自动仅同步 `-comfy` 家族（含 `-power*` / `-ema*`）并跳过重复 `-lycoris` 拷贝；本地 `train_local.py` 阶段存档同步补充保存独立的 `-power*` / `-ema*` 权重。
+
 ## [1.10.2] - 2026-12-01
 
 ### Changed
@@ -427,7 +445,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...HEAD
+[1.10.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...v1.10.3
 [1.10.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...v1.10.2
 [1.10.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...v1.10.1
 [1.10.0]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.9.1...v1.10.0

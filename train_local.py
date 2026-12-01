@@ -50,7 +50,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.2"
+    return "1.10.3"
 
 
 APP_VERSION = _load_app_version()
@@ -844,11 +844,11 @@ def export_and_sync_weights(
             if not train_f.exists():
                 train_f = None
 
-            if comfy_f or lyco_f or train_f:
-                ref_f = comfy_f or lyco_f or train_f
+            if comfy_f or lyco_f or train_f or ema_exports:
+                ref_f = comfy_f or lyco_f or (ema_exports[0] if ema_exports else train_f)
                 step_records.append((step_num, ref_f.stat().st_mtime, comfy_f, lyco_f, train_f, ema_exports))
 
-                # 同步阶段性权重到 output/<lora_name>/checkpoints/
+                # 同步阶段性权重到 output/<lora_name>/checkpoints/（含独立的 Power EMA 变体）
                 ckpt_archive_dir.mkdir(parents=True, exist_ok=True)
                 if comfy_f:
                     step_dst = ckpt_archive_dir / f"{lora_name}_step{step_num:06d}-comfy.safetensors"
@@ -858,6 +858,15 @@ def export_and_sync_weights(
                     step_dst_ly = ckpt_archive_dir / f"{lora_name}_step{step_num:06d}-lycoris.safetensors"
                     if not step_dst_ly.exists() or lyco_f.stat().st_mtime > step_dst_ly.stat().st_mtime + 1:
                         shutil.copy2(str(lyco_f), str(step_dst_ly))
+                for ema_sf in ema_exports:
+                    m_ema = re.search(r"-(?:power|ema)[^/\\]*\.safetensors$", ema_sf.name.lower())
+                    if m_ema:
+                        ema_arc_name = f"{lora_name}_step{step_num:06d}{ema_sf.name[m_ema.start():]}"
+                    else:
+                        ema_arc_name = f"{lora_name}_step{step_num:06d}-{ema_sf.name}"
+                    step_dst_ema = ckpt_archive_dir / ema_arc_name
+                    if not step_dst_ema.exists() or ema_sf.stat().st_mtime > step_dst_ema.stat().st_mtime + 1:
+                        shutil.copy2(str(ema_sf), str(step_dst_ema))
 
     # 2. 检查顶层最终 export/ 目录
     final_exp_dir = run_dir / "export"
@@ -920,8 +929,16 @@ def export_and_sync_weights(
             comfy_loras_dir.mkdir(parents=True, exist_ok=True)
             target_comfy_sub = comfy_loras_dir / lora_name
             target_comfy_sub.mkdir(parents=True, exist_ok=True)
+            has_comfy_variant = any(
+                (not ef.name.lower().endswith("-trainable.safetensors"))
+                and ("-comfy" in ef.name.lower() or "_comfy" in ef.name.lower())
+                for ef in exported_files
+            )
             for ef in exported_files:
-                if ef.name.endswith("-trainable.safetensors"):
+                low_ef = ef.name.lower()
+                if low_ef.endswith("-trainable.safetensors") or low_ef == "ema.safetensors":
+                    continue
+                if has_comfy_variant and not ("-comfy" in low_ef or "_comfy" in low_ef):
                     continue
                 target_comfy_dst = target_comfy_sub / ef.name
                 if not target_comfy_dst.exists() or ef.stat().st_mtime > target_comfy_dst.stat().st_mtime + 0.5:
@@ -2620,8 +2637,8 @@ WD_RULES = "{args.wd_rules}"
 TIMESTEP = "{timestep_mode}"
 {timestep_kwargs_str}
 SAVE_EVERY = {save_every_val}
-SAVE_MINUTES = 20
-KEEP_LAST = 5
+SAVE_MINUTES = 0
+KEEP_LAST = 2
 SAVE_FORMAT = "{resolved_save_format}"
 SAVE_FUSED_QKV = False
 {schedule_cfg_str}

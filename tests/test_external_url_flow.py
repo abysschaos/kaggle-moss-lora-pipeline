@@ -608,7 +608,17 @@ class ExternalUrlFlowTests(unittest.TestCase):
             root = Path(td)
             dl_dir = root / "dl"
             out_dir = root / "out"
+            comfy_dir = root / "comfy"
+            (comfy_dir / "models" / "loras").mkdir(parents=True)
             lora = "my_test_style"
+
+            snap_dir = dl_dir / "runs" / "moss" / lora / "ema_snapshots"
+            snap_dir.mkdir(parents=True)
+            (snap_dir / "step_00000540.safetensors").write_bytes(b"SNAP_INTERNAL")
+
+            resume_dir = dl_dir / "resume_latest" / lora / "step_00000540"
+            resume_dir.mkdir(parents=True)
+            (resume_dir / "optim.safetensors").write_bytes(b"RESUME_OPT_INTERNAL")
 
             for step_num, tag in ((350, b"OLD_350"), (540, b"NEW_540")):
                 ck_dir = dl_dir / "runs" / "moss" / lora / "checkpoints" / f"step_{step_num:08d}"
@@ -616,26 +626,54 @@ class ExternalUrlFlowTests(unittest.TestCase):
                 exp_dir.mkdir(parents=True)
                 (ck_dir / "state.json").write_text(json.dumps({"step": step_num}), encoding="utf-8")
                 (ck_dir / "optim.pt").write_bytes(b"OPT" * 100)
+                (ck_dir / "optim.safetensors").write_bytes(b"OPT_SF" * 50)
                 (ck_dir / "trainable.safetensors").write_bytes(b"TRN_" + tag)
                 (ck_dir / "ema.safetensors").write_bytes(b"EMA_" + tag)
                 (exp_dir / f"{lora}-comfy.safetensors").write_bytes(b"COMFY_" + tag)
                 (exp_dir / f"{lora}-lycoris.safetensors").write_bytes(b"LYCO_" + tag)
+                (exp_dir / f"{lora}-power0.05-comfy.safetensors").write_bytes(b"P005C_" + tag)
+                (exp_dir / f"{lora}-power0.1-comfy.safetensors").write_bytes(b"P010C_" + tag)
+                (exp_dir / f"{lora}-power0.05-lycoris.safetensors").write_bytes(b"P005L_" + tag)
 
-            res = extract_kaggle_outputs_from_dir(dl_dir, lora_name=lora, output_dir=str(out_dir))
+            res = extract_kaggle_outputs_from_dir(
+                dl_dir,
+                lora_name=lora,
+                output_dir=str(out_dir),
+                comfy_models_dir=str(comfy_dir),
+                copy_to_comfy=True,
+            )
             self.assertTrue(res["ok"])
             lora_out = out_dir / lora
             self.assertEqual((lora_out / f"{lora}-comfy.safetensors").read_bytes(), b"COMFY_NEW_540")
             self.assertEqual((lora_out / f"{lora}-lycoris.safetensors").read_bytes(), b"LYCO_NEW_540")
+            self.assertEqual((lora_out / f"{lora}-power0.05-comfy.safetensors").read_bytes(), b"P005C_NEW_540")
+            self.assertEqual((lora_out / f"{lora}-power0.1-comfy.safetensors").read_bytes(), b"P010C_NEW_540")
+            self.assertEqual((lora_out / f"{lora}-power0.05-lycoris.safetensors").read_bytes(), b"P005L_NEW_540")
             self.assertEqual((lora_out / f"{lora}-trainable.safetensors").read_bytes(), b"TRN_NEW_540")
-            self.assertEqual((lora_out / "ema.safetensors").read_bytes(), b"EMA_NEW_540")
+            # 绝不将内部 ema.safetensors / optim* / ema_snapshots 泄漏进成品目录
+            self.assertFalse((lora_out / "ema.safetensors").exists())
+            self.assertFalse((lora_out / "optim.safetensors").exists())
+            self.assertFalse((lora_out / "step_00000540.safetensors").exists())
+            # 阶段性 checkpoints/ 同步保留独立的 Power EMA 文件名，互不覆盖
             self.assertEqual((lora_out / "checkpoints" / f"{lora}_step000350-comfy.safetensors").read_bytes(), b"COMFY_OLD_350")
             self.assertEqual((lora_out / "checkpoints" / f"{lora}_step000540-comfy.safetensors").read_bytes(), b"COMFY_NEW_540")
-            # 验证已精简掉旧步数与最新步数的 optim.pt，保留 step_00000540 用于断点续炼
+            self.assertEqual((lora_out / "checkpoints" / f"{lora}_step000540-power0.05-comfy.safetensors").read_bytes(), b"P005C_NEW_540")
+            # ComfyUI 目录在存在 -comfy 时仅同步 -comfy 家族（含 Power EMA），跳过重复 -lycoris
+            comfy_lora_sub = comfy_dir / "models" / "loras" / lora
+            self.assertTrue((comfy_lora_sub / f"{lora}-comfy.safetensors").is_file())
+            self.assertTrue((comfy_lora_sub / f"{lora}-power0.05-comfy.safetensors").is_file())
+            self.assertTrue((comfy_lora_sub / f"{lora}-power0.1-comfy.safetensors").is_file())
+            self.assertFalse((comfy_lora_sub / f"{lora}-lycoris.safetensors").exists())
+            self.assertFalse((comfy_lora_sub / f"{lora}-power0.05-lycoris.safetensors").exists())
+            # 验证已精简掉旧步数、ema_snapshots 与 optim*，保留 step_00000540 用于断点续炼
             self.assertFalse((dl_dir / "runs" / "moss" / lora / "checkpoints" / "step_00000350").exists())
+            self.assertFalse(snap_dir.exists())
+            self.assertFalse((dl_dir / "resume_latest").exists())
             kept_latest = dl_dir / "runs" / "moss" / lora / "checkpoints" / "step_00000540"
             self.assertTrue((kept_latest / "state.json").is_file())
             self.assertTrue((kept_latest / "trainable.safetensors").is_file())
             self.assertFalse((kept_latest / "optim.pt").exists())
+            self.assertFalse((kept_latest / "optim.safetensors").exists())
 
     def test_pull_recovers_weights_when_cli_fails_with_partial_and_zero_byte_files(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1119,6 +1157,106 @@ class ExternalUrlFlowTests(unittest.TestCase):
                 },
             )
             self.assertEqual(stats.get("repo_id"), "pywuser/moss-lora-datasets")
+
+    def test_pull_uses_file_pattern_and_falls_back_for_legacy_checkpoints(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_proj = root / "proj"
+            out_dir = fake_proj / "output"
+            fake_cli = {"found": True, "cmd": ["kaggle"], "exe_path": "kaggle", "version": "2.2.5", "source": "test"}
+
+            calls = []
+
+            def _fake_stream(cmd, cwd, on_log=None, env=None):
+                calls.append(list(cmd))
+                p_idx = cmd.index("-p") + 1
+                dl_target = Path(cmd[p_idx])
+                if len(calls) == 1:
+                    # 首轮使用严格 comfy 过滤规则时模拟老式失败任务仅在 checkpoints/step_*/export/ 有产出
+                    return 0, ""
+                exp = dl_target / "runs" / "moss" / "legacy_lora" / "checkpoints" / "step_00000400" / "export"
+                exp.mkdir(parents=True, exist_ok=True)
+                (exp / "legacy_lora-power0.05-comfy.safetensors").write_bytes(b"LEGACY_P005")
+                return 0, ""
+
+            with (
+                mock.patch("core.kaggle_bridge.PROJECT_ROOT", fake_proj),
+                mock.patch("core.kaggle_bridge._stream_subprocess", side_effect=_fake_stream),
+            ):
+                res = pull_and_extract_kaggle_outputs(
+                    "owner/legacy-kernel",
+                    "legacy_lora",
+                    str(out_dir),
+                    cli_info=fake_cli,
+                    pull_scope="comfy",
+                )
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--page-size", calls[0])
+            self.assertIn("--file-pattern", calls[0])
+            self.assertIn("resume_latest", calls[0][calls[0].index("--file-pattern") + 1])
+            self.assertNotIn("checkpoints|", calls[1][calls[1].index("--file-pattern") + 1])
+            self.assertEqual(
+                (out_dir / "legacy_lora" / "legacy_lora-power0.05-comfy.safetensors").read_bytes(),
+                b"LEGACY_P005",
+            )
+
+            # 再测旧版 Kaggle CLI 不识别 --file-pattern 时自动回退无过滤模式
+            calls.clear()
+            shutil.rmtree(fake_proj, ignore_errors=True)
+
+            def _fake_old_cli(cmd, cwd, on_log=None, env=None):
+                calls.append(list(cmd))
+                if "--file-pattern" in cmd:
+                    return 2, "kaggle kernels output: error: unrecognized arguments: --file-pattern"
+                p_idx = cmd.index("-p") + 1
+                dl_target = Path(cmd[p_idx])
+                out_d = dl_target / "output" / "oldcli_lora"
+                out_d.mkdir(parents=True, exist_ok=True)
+                (out_d / "oldcli_lora-comfy.safetensors").write_bytes(b"OLD_CLI_OK")
+                return 0, ""
+
+            with (
+                mock.patch("core.kaggle_bridge.PROJECT_ROOT", fake_proj),
+                mock.patch("core.kaggle_bridge._stream_subprocess", side_effect=_fake_old_cli),
+            ):
+                res2 = pull_and_extract_kaggle_outputs(
+                    "owner/old-cli",
+                    "oldcli_lora",
+                    str(out_dir),
+                    cli_info=fake_cli,
+                    pull_scope="all_exports",
+                )
+
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--file-pattern", calls[0])
+            self.assertNotIn("--file-pattern", calls[1])
+
+    def test_cloud_hot_cold_storage_and_keep_resume_dry_check(self):
+        moss_src = (PROJECT_ROOT / "train_moss.py").read_text(encoding="utf-8")
+        local_src = (PROJECT_ROOT / "train_local.py").read_text(encoding="utf-8")
+
+        self.assertIn('os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"', moss_src)
+        self.assertNotIn("HF_HUB_ENABLE_HF_TRANSFER", moss_src)
+        self.assertNotIn("os.symlink(working_runs", moss_src)
+        self.assertIn("/kaggle/working/resume_latest", moss_src)
+        self.assertIn("SAVE_MINUTES = 0", moss_src)
+        self.assertIn("KEEP_LAST = 2", moss_src)
+        self.assertIn("SAVE_MINUTES = 0", local_src)
+        self.assertIn("KEEP_LAST = 2", local_src)
+
+        proc = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "train_moss.py"), "--dry_config_check", "--keep_cloud_resume"],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        parsed = json.loads(proc.stdout)
+        self.assertTrue(parsed.get("keep_cloud_resume"))
 
 
 if __name__ == "__main__":

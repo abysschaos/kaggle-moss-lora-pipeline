@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.10.2")
-        self.assertEqual(train_local._load_app_version(), "1.10.2")
+        self.assertEqual(ver, "1.10.3")
+        self.assertEqual(train_local._load_app_version(), "1.10.3")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)
@@ -536,22 +536,44 @@ class PresetsAndMathTest(unittest.TestCase):
             train_local.apply_compatibility_patches(t_dir)
             self.assertEqual(entry_py.read_text(encoding="utf-8"), first_patched)
 
-            # 验证 export_and_sync_weights 同时保留 raw 与 -ema 权重且互不覆盖
+            # 验证 export_and_sync_weights 同时保留 raw 与 -ema 权重且互不覆盖，且 ComfyUI 同步优选 -comfy
+            ck_exp_dir = t_dir / "runs" / "moss" / "demo_lora" / "checkpoints" / "step_00000100" / "export"
+            ck_exp_dir.mkdir(parents=True)
+            (t_dir / "runs" / "moss" / "demo_lora" / "checkpoints" / "step_00000100" / "state.json").write_text(
+                json.dumps({"step": 100}), encoding="utf-8"
+            )
+            step_p005 = self._make_minimal_safetensors({"a": [2, 2]}, {"kohakumoss_step": "100"})
+            (ck_exp_dir / "demo_lora-comfy.safetensors").write_bytes(step_p005)
+            (ck_exp_dir / "demo_lora-power0.05-comfy.safetensors").write_bytes(step_p005 + b"STEP100_P005")
+
             exp_dir = t_dir / "runs" / "moss" / "demo_lora" / "export"
             exp_dir.mkdir(parents=True)
             raw_bytes = self._make_minimal_safetensors({"a": [2, 2]}, {"kohakumoss_step": "200"})
+            lyco_bytes = self._make_minimal_safetensors({"a": [2, 2]}, {"kohakumoss_step": "200"}) + b"LYCO"
             ema_bytes = self._make_minimal_safetensors({"a": [2, 2]}, {"kohakumoss_step": "200", "kohakumoss_ema": "ema0.97"}) + b"EMA"
             (exp_dir / "demo_lora-comfy.safetensors").write_bytes(raw_bytes)
+            (exp_dir / "demo_lora-lycoris.safetensors").write_bytes(lyco_bytes)
             (exp_dir / "demo_lora-ema0.97-comfy.safetensors").write_bytes(ema_bytes)
 
+            comfy_root = Path(tmp) / "comfy"
+            (comfy_root / "models" / "loras").mkdir(parents=True)
             out_folder = Path(tmp) / "output" / "demo_lora"
             exported, step_num = train_local.export_and_sync_weights(
-                t_dir, "demo_lora", out_folder, quiet=True
+                t_dir, "demo_lora", out_folder, comfy_models_dir=str(comfy_root), copy_to_comfy=True, quiet=True
             )
             self.assertEqual(step_num, 200)
             self.assertEqual((out_folder / "demo_lora-comfy.safetensors").read_bytes(), raw_bytes)
+            self.assertEqual((out_folder / "demo_lora-lycoris.safetensors").read_bytes(), lyco_bytes)
             self.assertEqual((out_folder / "demo_lora-ema0.97-comfy.safetensors").read_bytes(), ema_bytes)
-            self.assertEqual(len(exported), 2)
+            self.assertEqual(
+                (out_folder / "checkpoints" / "demo_lora_step000100-power0.05-comfy.safetensors").read_bytes(),
+                step_p005 + b"STEP100_P005",
+            )
+            self.assertEqual(len(exported), 3)
+            comfy_sub = comfy_root / "models" / "loras" / "demo_lora"
+            self.assertTrue((comfy_sub / "demo_lora-comfy.safetensors").is_file())
+            self.assertTrue((comfy_sub / "demo_lora-ema0.97-comfy.safetensors").is_file())
+            self.assertFalse((comfy_sub / "demo_lora-lycoris.safetensors").exists())
 
     def test_inspect_safetensors_full_matrix_lokr_without_spec_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

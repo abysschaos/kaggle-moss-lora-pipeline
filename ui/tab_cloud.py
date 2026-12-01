@@ -194,6 +194,34 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
         "设为 540 分钟（9小时）时，云端会在超时前自动触发保存当前步检查点并导出 results.zip！",
     )
 
+    resume_keep_row = tk.Frame(cfg_card, bg=c["bg_dark"])
+    resume_keep_row.pack(fill=tk.X, pady=(0, 5))
+    tk.Label(resume_keep_row, text="云端断点留存:", bg=c["bg_dark"], fg=c["text_main"], font=(c["font_family"], 8), width=13, anchor="w").pack(side=tk.LEFT)
+    btn_keep_res = ToggleButton(
+        resume_keep_row,
+        variable=app.var_kaggle_keep_resume,
+        text_on="💾 完工保留最新1份续训断点 (已开)",
+        text_off="💾 完工不留续训断点 (省空间)",
+        on_bg=c["accent_green"],
+        off_fg=c["accent_green"],
+        padx=8,
+        pady=3,
+    )
+    btn_keep_res.pack(side=tk.LEFT, padx=(0, 8))
+    HoverTooltip(
+        btn_keep_res,
+        "冷热分离模式下训练期断点全程位于大容量 /tmp；若触发超时守卫未跑完，系统会自动保存最新 1 份无损续训断点至 /kaggle/working/resume_latest/。\n"
+        "开启此开关后，即使 100% 正常跑完也会额外留存最新 1 份完整断点供下轮无缝无损 resume。",
+    )
+    tk.Label(
+        resume_keep_row,
+        text="超时早停时始终自动保住最新 1 份无损断点",
+        bg=c["bg_dark"],
+        fg=c["text_sub"],
+        font=(c["font_family"], 8),
+        anchor="w",
+    ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
     src_row = tk.Frame(cfg_card, bg=c["bg_dark"])
     src_row.pack(fill=tk.X, pady=(0, 6))
     tk.Label(src_row, text="训练图集来源:", bg=c["bg_dark"], fg=c["text_main"], font=(c["font_family"], 8), width=13, anchor="w").pack(side=tk.LEFT)
@@ -572,6 +600,27 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
         "调用 `kaggle kernels push --no-run`（2 秒 Quick Save，不进后台批处理队列）并自动打开网页 `/edit`；\n"
         "确认关闭右下/左下 Active Events 旧占用并点顶部【Run All】即可用交互式 GPU 池立即开炼。",
     )
+
+    pull_scope_row = tk.Frame(pipe_card, bg=c["bg_dark"])
+    pull_scope_row.pack(fill=tk.X, pady=(0, 5))
+    tk.Label(
+        pull_scope_row,
+        text="拉回范围:",
+        bg=c["bg_dark"],
+        fg=c["text_main"],
+        font=(c["font_family"], 8, "bold"),
+        width=9,
+        anchor="w",
+    ).pack(side=tk.LEFT)
+    SegmentedSelector(
+        pull_scope_row,
+        variable=app.var_kaggle_pull_scope,
+        options=[
+            ("comfy", "🎯 仅最终 ComfyUI 成品 (推荐)", c["accent_purple"]),
+            ("all_exports", "📦 全部导出权重 (含 LyCORIS/阶段)", c["accent_blue"]),
+            ("full", "🗂️ 完整原始输出", c["accent_yellow"]),
+        ],
+    ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     step_row = tk.Frame(pipe_card, bg=c["bg_dark"])
     step_row.pack(fill=tk.X, pady=(0, 5))

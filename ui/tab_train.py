@@ -569,14 +569,50 @@ def build_train_tab(parent, app) -> ScrollableFrame:
     cb_ema.pack(side=tk.LEFT, padx=(3, 8))
     HoverTooltip(cb_ema, "推荐 0.0 关闭或选 power (EDM2 双尺度 sigma_rel=[0.05,0.10] 自适应平滑，短/长程皆可)；也支持 0.97~0.995。")
     tk.Label(opt_row2, text="时间步采样:", bg=c["card_bg"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
-    cb_ts = ttk.Combobox(opt_row2, textvariable=app.var_timestep, values=["moss", "uniform", "logit_normal"], state="readonly", width=12)
+    cb_ts = ttk.Combobox(opt_row2, textvariable=app.var_timestep, values=["moss", "uniform", "logit_normal", "slide"], state="readonly", width=12)
     cb_ts.pack(side=tk.LEFT, padx=(3, 0))
     cb_ts.bind("<<ComboboxSelected>>", lambda _e: app.on_dynamic_controls_changed())
-    HoverTooltip(cb_ts, "绝大多数情况锁定 moss；uniform 会禁用 Mu；logit_normal 的 Mu 正负号与 moss 相反。")
+    HoverTooltip(
+        cb_ts,
+        "常规锁定 moss；uniform 禁用 Mu；logit_normal 的 Mu 符号与 moss 相反；\n"
+        "slide 为连续逐歩滑窗采样（需开右下方滑窗参数，从起始 Mu 随步数滑至终止 Mu）。",
+    )
+
+    # 动态滑窗参数行 (仅在 timestep == 'slide' 时展示)
+    app.slide_row = tk.Frame(app.adv_drawer_frame, bg=c["bg_dark"], padx=6, pady=4)
+    tk.Label(app.slide_row, text="滑窗起止:", bg=c["bg_dark"], fg=c["accent_blue"], font=(c["font_family"], 8, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+    tk.Label(app.slide_row, text="终止 Mu (End):", bg=c["bg_dark"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
+    cb_mu_end = ttk.Combobox(
+        app.slide_row,
+        textvariable=app.var_timestep_mu_end,
+        values=["-0.35", "-0.20", "-0.15", "0.0", "0.20", "0.35", "0.50"],
+        width=7,
+    )
+    cb_mu_end.pack(side=tk.LEFT, padx=(3, 10))
+    HoverTooltip(
+        cb_mu_end,
+        "slide 结束时的终止重心 Mu（与上方‘时间步重心 (Mu)’作为起始 Mu 配对：\n"
+        "画风/LoKr 推荐 -0.65 -> -0.20；全阶段精修推荐 -0.85 -> -0.15 或 0.25）。",
+    )
+    tk.Label(app.slide_row, text="滑窗宽度 (0=全区):", bg=c["bg_dark"], fg=c["text_sub"], font=(c["font_family"], 8)).pack(side=tk.LEFT)
+    cb_slide_win = ttk.Combobox(
+        app.slide_row,
+        textvariable=app.var_timestep_slide_window,
+        values=["0.0", "0.75", "0.60", "0.50"],
+        width=6,
+    )
+    cb_slide_win.pack(side=tk.LEFT, padx=(3, 6))
+    HoverTooltip(
+        cb_slide_win,
+        "0.0 = 全区间重心连续漂移 [0.001, 0.999]；\n"
+        "0.50~0.75 = 硬截断移动窗口，从前期 [1-w, 1.0] 随步数线性滑至后期 [0, w]（保留 2% 均匀锚点防遗忘）；\n"
+        "开启 slide 时建议配 constant 学习率或高尾段调度，避免后期细节区掉速。",
+    )
 
     # 增强与种子行
     aug_row = tk.Frame(app.adv_drawer_frame, bg=c["card_bg"])
     aug_row.pack(fill=tk.X, pady=(0, 5))
+    app.aug_row = aug_row
     tgl_flip = ToggleButton(
         aug_row, variable=app.var_flip,
         text_on="随机水平翻转 (Flip): 开", text_off="随机水平翻转 (Flip): 关",

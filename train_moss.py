@@ -24,7 +24,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.3"
+    return "1.10.4"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:
@@ -241,10 +241,14 @@ parser.add_argument("--ema", type=str, default=os.environ.get("EMA", "0.0"),
 parser.add_argument("--grad_acc", type=int, default=int(os.environ.get("GRAD_ACC", "1")),
                     help="Gradient accumulation steps (default: 1; 2~4 stabilizes complex outfits on <=12GB)")
 parser.add_argument("--timestep", type=str, default=os.environ.get("TIMESTEP", "moss"),
-                    choices=["moss", "uniform", "logit_normal"],
-                    help="Timestep distribution: moss, uniform, or logit_normal")
+                    choices=["moss", "uniform", "logit_normal", "slide"],
+                    help="Timestep distribution: moss, uniform, logit_normal, or slide")
 parser.add_argument("--timestep_mu", type=float, default=float(os.environ.get("TIMESTEP_MU", "-1.09")),
-                    help="Mean mu for moss/logit_normal timestep sampling")
+                    help="Mean mu (or start mu for slide) for timestep sampling")
+parser.add_argument("--timestep_mu_end", type=float, default=float(os.environ.get("TIMESTEP_MU_END", "-0.15")),
+                    help="Ending mu when --timestep slide is active (default: -0.15)")
+parser.add_argument("--timestep_slide_window", type=float, default=float(os.environ.get("TIMESTEP_SLIDE_WINDOW", "0.0")),
+                    help="Optional sliding window width in [0.0, 0.95] for --timestep slide (0.0=full range drift)")
 parser.add_argument("--text_drop", type=float, default=float(os.environ.get("TEXT_DROP", "0.05")),
                     help="Empty-prompt unconditional dropout probability (default: 0.05)")
 parser.add_argument("--flip", action="store_true",
@@ -1361,6 +1365,93 @@ if os.path.exists(tpl_py_file):
     except Exception as tpl_err:
         print("Note: Could not patch template.py for JSONL short:", tpl_err)
 
+# 注入 SlideTimestep（连续逐歩滑窗 / 截断滑窗时间步采样，注册至 TIMESTEPS）
+ts_simple_file = os.path.join(trainer_dir, "src", "kohakumoss", "diffusion", "timestep", "simple.py")
+if os.path.exists(ts_simple_file):
+    try:
+        with open(ts_simple_file, "r", encoding="utf-8") as f:
+            s_content = f.read()
+        if "MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP" not in s_content:
+            slide_cls_code = (
+                '\n\nclass SlideTimestep:\n'
+                '    """[MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP] Continuous per-step sliding timestep sampler (MOSS sigma = 1 - sigmoid(mu(t) + s * Z))."""\n\n'
+                '    def __init__(\n'
+                '        self,\n'
+                '        mu_start: float = -0.85,\n'
+                '        mu_end: float = -0.15,\n'
+                '        s: float = 0.95,\n'
+                '        shift: float = 1.0,\n'
+                '        total_steps: int = 1000,\n'
+                '        low_start: float = 0.001,\n'
+                '        high_start: float = 0.999,\n'
+                '        low_end: float = 0.001,\n'
+                '        high_end: float = 0.999,\n'
+                '        uniform_mix: float = 0.02,\n'
+                '    ):\n'
+                '        self.mu_start = float(mu_start)\n'
+                '        self.mu_end = float(mu_end)\n'
+                '        self.s = max(1e-4, float(s))\n'
+                '        self.shift = bind_shift(float(shift))\n'
+                '        self.total_steps = max(1, int(total_steps))\n'
+                '        self.low_start = max(1e-4, min(0.999, float(low_start)))\n'
+                '        self.high_start = max(self.low_start + 1e-4, min(1.0, float(high_start)))\n'
+                '        self.low_end = max(1e-4, min(0.999, float(low_end)))\n'
+                '        self.high_end = max(self.low_end + 1e-4, min(1.0, float(high_end)))\n'
+                '        self.uniform_mix = max(0.0, min(1.0, float(uniform_mix)))\n\n'
+                '    def sample(self, batch: int, generator: torch.Generator, step: int) -> Tensor:\n'
+                '        progress = max(0.0, min(1.0, float(step) / float(self.total_steps)))\n'
+                '        mu_cur = self.mu_start + (self.mu_end - self.mu_start) * progress\n'
+                '        lo_cur = self.low_start + (self.low_end - self.low_start) * progress\n'
+                '        hi_cur = self.high_start + (self.high_end - self.high_start) * progress\n'
+                '        if hi_cur <= lo_cur + 1e-4:\n'
+                '            hi_cur = min(1.0, lo_cur + 1e-4)\n'
+                '        z = torch.randn(batch, generator=generator)\n'
+                '        raw_sigma = 1.0 - torch.sigmoid(mu_cur + self.s * z)\n'
+                '        sigma = lo_cur + (hi_cur - lo_cur) * raw_sigma\n'
+                '        if self.uniform_mix > 0.0:\n'
+                '            mix_mask = torch.rand(batch, generator=generator) < self.uniform_mix\n'
+                '            if mix_mask.any():\n'
+                '                u_sigma = 0.001 + 0.998 * torch.rand(batch, generator=generator)\n'
+                '                sigma = torch.where(mix_mask, u_sigma, sigma)\n'
+                '        return self.shift(sigma.clamp(0.001, 0.999))\n'
+            )
+            s_patched = s_content.rstrip() + slide_cls_code
+            compile(s_patched, ts_simple_file, "exec")
+            with open(ts_simple_file, "w", encoding="utf-8") as f:
+                f.write(s_patched)
+            print("Injected SlideTimestep implementation into diffusion/timestep/simple.py.")
+    except Exception as ts_err:
+        print("Note: Could not patch diffusion/timestep/simple.py:", ts_err)
+
+ts_init_file = os.path.join(trainer_dir, "src", "kohakumoss", "diffusion", "timestep", "__init__.py")
+if os.path.exists(ts_init_file):
+    try:
+        with open(ts_init_file, "r", encoding="utf-8") as f:
+            ti_content = f.read()
+        if "MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP" not in ti_content:
+            ti_patched = ti_content.replace(
+                "from kohakumoss.diffusion.timestep.simple import LogitNormalTimestep, UniformTimestep",
+                "from kohakumoss.diffusion.timestep.simple import LogitNormalTimestep, SlideTimestep, UniformTimestep",
+                1,
+            )
+            ti_patched = ti_patched.replace(
+                'TIMESTEPS.add("logit_normal", LogitNormalTimestep)',
+                'TIMESTEPS.add("logit_normal", LogitNormalTimestep)\nTIMESTEPS.add("slide", SlideTimestep)  # [MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP]',
+                1,
+            )
+            ti_patched = ti_patched.replace(
+                '"MossTimestep",',
+                '"MossTimestep",\n    "SlideTimestep",',
+                1,
+            )
+            if "MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP" in ti_patched:
+                compile(ti_patched, ts_init_file, "exec")
+                with open(ts_init_file, "w", encoding="utf-8") as f:
+                    f.write(ti_patched)
+                print("Registered 'slide' sampler in diffusion/timestep/__init__.py.")
+    except Exception as tsi_err:
+        print("Note: Could not patch diffusion/timestep/__init__.py:", tsi_err)
+
 os.chdir(trainer_dir)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "--no-deps", "-e", "."], check=True)
 # 保留容器预装 torch/CUDA 栈不被覆盖，同时补齐并校准满足最低版本门槛的核心训练依赖
@@ -1907,11 +1998,34 @@ else:
 
 grad_acc_val = max(1, int(args.grad_acc))
 timestep_mu_val = float(args.timestep_mu)
+timestep_mu_end_val = float(getattr(args, "timestep_mu_end", -0.15))
+timestep_slide_win_val = max(0.0, float(getattr(args, "timestep_slide_window", 0.0)))
 timestep_mode = args.timestep.lower()
 if timestep_mode == "uniform":
     timestep_kwargs_str = 'TIMESTEP_KWARGS = {"shift": 1.0}'
 elif timestep_mode == "logit_normal":
     timestep_kwargs_str = f'TIMESTEP_KWARGS = {{\n    "mu": {timestep_mu_val},\n    "s": 1.0,\n    "shift": 1.0,\n}}'
+elif timestep_mode == "slide":
+    if timestep_slide_win_val > 0.0:
+        w = max(0.15, min(0.95, timestep_slide_win_val))
+        lo_s, hi_s = max(0.001, round(1.0 - w, 4)), 0.999
+        lo_e, hi_e = 0.001, min(0.999, round(w, 4))
+    else:
+        lo_s, hi_s, lo_e, hi_e = 0.001, 0.999, 0.001, 0.999
+    timestep_kwargs_str = (
+        "TIMESTEP_KWARGS = {\n"
+        f'    "mu_start": {timestep_mu_val},\n'
+        f'    "mu_end": {timestep_mu_end_val},\n'
+        '    "s": 0.95,\n'
+        '    "shift": 1.0,\n'
+        f'    "total_steps": {max(1, int(effective_steps))},\n'
+        f'    "low_start": {lo_s},\n'
+        f'    "high_start": {hi_s},\n'
+        f'    "low_end": {lo_e},\n'
+        f'    "high_end": {hi_e},\n'
+        '    "uniform_mix": 0.02,\n'
+        "}"
+    )
 else:
     timestep_mode = "moss"
     timestep_kwargs_str = f'TIMESTEP_KWARGS = {{\n    "mu": {timestep_mu_val},\n    "s": 0.95,\n    "shift": 1.0,\n    "cutoff": 0.95,\n    "uniform_mix": 0.01,\n}}'
@@ -2507,6 +2621,8 @@ summary_data = {
     "grad_acc": grad_acc_val,
     "timestep": timestep_mode,
     "timestep_mu": timestep_mu_val,
+    "timestep_mu_end": timestep_mu_end_val,
+    "timestep_slide_window": timestep_slide_win_val,
     "text_drop": text_drop_val,
     "flip": flip_val,
     "seed": seed_val,

@@ -80,7 +80,7 @@ flowchart LR
 ### 方式一：Windows 本地极速上手（3 步零黑框启动）
 
 #### 1. 获取项目代码与发行工具
-- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.3)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.3_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
+- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.4)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.4_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
 
 #### 2. 环境就绪与原生启动器构建
 - **若本机已安装 ComfyUI / 秋叶 / StabilityMatrix / Conda 整合包**：启动器与控制台会自动全盘扫描并将缺失训练包隔离装入 `runtime/overlay_site`（零污染不破坏他人原有整合包）。
@@ -241,7 +241,7 @@ python train_local.py `
 
 ```text
 kaggle_moss_lora_pipeline/
-├── VERSION                                    # 单一版本信源 (1.10.3)
+├── VERSION                                    # 单一版本信源 (1.10.4)
 ├── LICENSE                                    # Apache License 2.0 开源协议
 ├── CHANGELOG.md                               # Keep a Changelog 1.1.0 演进记录
 ├── README.md                                  # 项目主文档与全双轨操作指南
@@ -340,9 +340,11 @@ kaggle_moss_lora_pipeline/
 
 ## 更新计划 (Roadmap)
 
-以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.3`）：
+以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.4`）：
 
-### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.3`)
+### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.4`)
+- **✅ 已在 `v1.10.4` 交付 — 方案二 `SlideTimestep` 引擎级滑窗时间步补丁与双轨/GUI 完整打通**：
+  - 双轨 `apply_compatibility_patches` 新增幂等补丁向底层 `KohakuMossTrainer` 原生注册 `TIMESTEPS["slide"]`（`SlideTimestep`），支持按训练进度连续平滑滑动重心（`--timestep_mu -> --timestep_mu_end`）及可选硬截断移动窗口（`--timestep_slide_window`）；同步更新 Tab 1 高阶动态控件、任务档案、`train_moss.py --dry_config_check` 与 `.ipynb` 模板。
 - **✅ 已在 `v1.10.3` 交付 — 云端冷热存储分离防 20GB 爆盘、按需无损断点留存、精准轻量拉回与双轨 EMA 归档修复**：
   - 云端 `train_moss.py` 取消向 `/kaggle/working/runs` 建软链，将大容量优化器断点与 `ema_snapshots/` 留在大容量 `/tmp`（60 GB+）并通过后台轻量线程同步成品至 `/kaggle/working/output/`，超时早停或启用 `--keep_cloud_resume` 时按需保住最新 1 份完整无损断点；双轨统一收紧 `SAVE_MINUTES=0 / KEEP_LAST=2`，云端升级 `HF_XET_HIGH_PERFORMANCE=1`；
   - `core/kaggle_bridge.py` 与 Tab 4 新增 **【🎯 仅最终 ComfyUI 成品 / 📦 全部导出权重 / 🗂️ 完整原始输出】** `--file-pattern` 精准过滤拉回，修复 Power EMA 文件名互相覆盖与 `ema.safetensors` / `optim*` 泄漏进成品目录的问题，双轨同步 ComfyUI 时优选仅拷贝 `-comfy` 家族权重。

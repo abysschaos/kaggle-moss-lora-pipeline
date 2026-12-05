@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.10.3")
-        self.assertEqual(train_local._load_app_version(), "1.10.3")
+        self.assertEqual(ver, "1.10.4")
+        self.assertEqual(train_local._load_app_version(), "1.10.4")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)
@@ -1104,6 +1104,192 @@ class PresetsAndMathTest(unittest.TestCase):
         self.assertEqual(ns["CAPTION"]["nl"]["p_short"], 0.35)
         self.assertIs(ns["DATASETS"][0]["is_enabled"], True)
         self.assertEqual(ns["SAMPLE_PROMPTS"], [sample_prompt])
+
+    def test_slide_timestep_patch_idempotency_math_and_cloud_dry_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t_dir = Path(tmp) / "KohakuMossTrainer"
+            ts_dir = t_dir / "src" / "kohakumoss" / "diffusion" / "timestep"
+            ts_dir.mkdir(parents=True)
+            simple_py = ts_dir / "simple.py"
+            init_py = ts_dir / "__init__.py"
+            simple_py.write_text(
+                'from functools import partial\n'
+                'import torch\n'
+                'from torch import Tensor\n\n'
+                'def bind_shift(shift: float):\n'
+                '    return lambda x: x\n\n'
+                'class UniformTimestep:\n'
+                '    pass\n\n'
+                'class LogitNormalTimestep:\n'
+                '    pass\n',
+                encoding="utf-8",
+            )
+            init_py.write_text(
+                'from kohakumoss.diffusion.timestep.moss import TECH_REPORT_STAGE3, MossTimestep, moss_pmf\n'
+                'from kohakumoss.diffusion.timestep.shift import shift_sigma\n'
+                'from kohakumoss.diffusion.timestep.simple import LogitNormalTimestep, UniformTimestep\n'
+                'from kohakumoss_common.registry import Registry\n\n'
+                'TIMESTEPS = Registry("timestep sampler")\n'
+                'TIMESTEPS.add("moss", MossTimestep)\n'
+                'TIMESTEPS.add("uniform", UniformTimestep)\n'
+                'TIMESTEPS.add("logit_normal", LogitNormalTimestep)\n\n'
+                '__all__ = [\n'
+                '    "TECH_REPORT_STAGE3",\n'
+                '    "TIMESTEPS",\n'
+                '    "LogitNormalTimestep",\n'
+                '    "MossTimestep",\n'
+                '    "UniformTimestep",\n'
+                '    "moss_pmf",\n'
+                '    "shift_sigma",\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            train_local.apply_compatibility_patches(t_dir)
+            s_once = simple_py.read_text(encoding="utf-8")
+            i_once = init_py.read_text(encoding="utf-8")
+            self.assertIn("MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP", s_once)
+            self.assertIn("class SlideTimestep:", s_once)
+            self.assertIn("MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP", i_once)
+            self.assertIn('TIMESTEPS.add("slide", SlideTimestep)', i_once)
+            self.assertIn('"SlideTimestep"', i_once)
+            compile(s_once, str(simple_py), "exec")
+            compile(i_once, str(init_py), "exec")
+
+            # 二次调用严格幂等
+            train_local.apply_compatibility_patches(t_dir)
+            self.assertEqual(simple_py.read_text(encoding="utf-8"), s_once)
+            self.assertEqual(init_py.read_text(encoding="utf-8"), i_once)
+
+            # 验证 _build_timestep_cfg("slide", ...) 生成合法配置字典
+            ts_mode, ts_code = train_local._build_timestep_cfg(
+                "slide", -0.85, mu_end=0.35, slide_window=0.6, total_steps=500
+            )
+            self.assertEqual(ts_mode, "slide")
+            ns_cfg = {}
+            exec(compile(ts_code, "<slide_cfg>", "exec"), ns_cfg)
+            kw = ns_cfg["TIMESTEP_KWARGS"]
+            self.assertEqual(kw["mu_start"], -0.85)
+            self.assertEqual(kw["mu_end"], 0.35)
+            self.assertEqual(kw["total_steps"], 500)
+            self.assertAlmostEqual(kw["low_start"], 0.4)
+            self.assertAlmostEqual(kw["high_end"], 0.6)
+
+            # 验证 SlideTimestep 数值动力学契约（step=0 高噪均值 > step=T 低噪均值 + 硬截断滑窗边界）
+            try:
+                import torch
+            except Exception:
+                torch = None
+            if torch is not None:
+                ns_mod = {}
+                exec(compile(s_once, str(simple_py), "exec"), ns_mod)
+                SlideTimestep = ns_mod["SlideTimestep"]
+                drift = SlideTimestep(mu_start=-0.85, mu_end=0.35, total_steps=1000, uniform_mix=0.0)
+                gen0 = torch.Generator().manual_seed(42)
+                gen1 = torch.Generator().manual_seed(42)
+                sig_start = drift.sample(512, gen0, 0)
+                sig_end = drift.sample(512, gen1, 1000)
+                self.assertGreater(float(sig_start.mean()), float(sig_end.mean()) + 0.15)
+
+                win_sampler = SlideTimestep(
+                    mu_start=-0.85,
+                    mu_end=0.35,
+                    total_steps=1000,
+                    low_start=0.4,
+                    high_start=0.999,
+                    low_end=0.001,
+                    high_end=0.6,
+                    uniform_mix=0.0,
+                )
+                w0 = win_sampler.sample(256, torch.Generator().manual_seed(7), 0)
+                w1 = win_sampler.sample(256, torch.Generator().manual_seed(7), 1000)
+                self.assertGreaterEqual(float(w0.min()), 0.4 - 1e-5)
+                self.assertLessEqual(float(w0.max()), 0.999 + 1e-5)
+                self.assertGreaterEqual(float(w1.min()), 0.001 - 1e-5)
+                self.assertLessEqual(float(w1.max()), 0.6 + 1e-5)
+
+            # 验证参数校验 + CLI 传参 + Cloud Payload + train_moss --dry_config_check 全链路
+            from core.kaggle_bridge import build_cloud_config_payload
+            from core.trainer_runner import build_train_command, validate_training_params
+
+            raw = {
+                "data_dir": tmp,
+                "comfy_models_dir": "",
+                "output_dir": tmp,
+                "lora_name": "slide_demo",
+                "trigger_word": "",
+                "algo": "lokr",
+                "dora": False,
+                "target_preset": "attn-mlp+modulation",
+                "loraplus_ratio": "1.0",
+                "repeats": "5",
+                "epochs": "5",
+                "steps": "500",
+                "rank": "10000",
+                "alpha": "1.0",
+                "lr": "4e-4",
+                "save_every": "100",
+                "grad_acc": "1",
+                "timestep": "slide",
+                "timestep_mu": "-0.65",
+                "timestep_mu_end": "-0.15",
+                "timestep_slide_window": "0.6",
+                "lokr_factor": "8",
+                "lokr_full_matrix": True,
+                "lokr_decompose_both": False,
+                "train_norms": True,
+                "rank_dropout": "0.0",
+                "module_dropout": "0.0",
+                "input_dropout": "0.0",
+                "warmup_steps": "40",
+                "weight_decay": "0.01",
+                "wd_rules": "moss",
+                "ema": "power",
+                "text_drop": "0.10",
+                "seed": "0",
+                "precision": "bf16",
+                "base_precision": "auto",
+                "vram_preset": "auto",
+                "resolution": "1024",
+                "text_device": "cpu",
+                "vae_device": "cuda",
+                "save_format": "both",
+                "tune": "off",
+                "lr_scheduler": "constant",
+            }
+            cleaned, err = validate_training_params(raw)
+            self.assertIsNone(err)
+            self.assertEqual(cleaned["timestep"], "slide")
+            self.assertEqual(cleaned["timestep_mu_end"], -0.15)
+            self.assertEqual(cleaned["timestep_slide_window"], 0.6)
+            cmd = build_train_command(cleaned, "fresh")
+            self.assertIn("--timestep_mu_end", cmd)
+            self.assertIn("--timestep_slide_window", cmd)
+            payload = build_cloud_config_payload(cleaned, {"accelerator": "NvidiaTeslaT4"})
+            self.assertEqual(payload["timestep"], "slide")
+            self.assertEqual(payload["timestep_mu_end"], -0.15)
+            self.assertEqual(payload["timestep_slide_window"], 0.6)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(PROJECT_ROOT / "train_moss.py"),
+                    "--dry_config_check",
+                    "--timestep", "slide",
+                    "--timestep_mu", "-0.65",
+                    "--timestep_mu_end", "-0.15",
+                    "--timestep_slide_window", "0.6",
+                ],
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            dry_json = json.loads(proc.stdout)
+            self.assertEqual(dry_json["timestep"], "slide")
+            self.assertEqual(dry_json["timestep_mu"], -0.65)
+            self.assertEqual(dry_json["timestep_mu_end"], -0.15)
+            self.assertEqual(dry_json["timestep_slide_window"], 0.6)
 
 
 if __name__ == "__main__":

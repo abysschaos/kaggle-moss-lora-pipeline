@@ -10,7 +10,7 @@ $Host.UI.RawUI.WindowTitle = "OpenMOSS MOSS-Image Local LoRA Trainer"
 $projectRoot = (Get-Item $PSScriptRoot\..).FullName
 Set-Location $projectRoot
 
-$appVersion = "1.10.3"
+$appVersion = "1.10.4"
 $versionFile = Join-Path $projectRoot "VERSION"
 if (Test-Path $versionFile) {
     $rawVer = (Get-Content $versionFile -Raw -Encoding UTF8).Trim()

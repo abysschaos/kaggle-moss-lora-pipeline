@@ -44,6 +44,15 @@ def validate_training_params(raw: dict) -> tuple:
         grad_acc = int(float(str(raw["grad_acc"]).strip()))
         mu_raw = str(raw.get("timestep_mu", "")).strip()
         timestep_mu = float(mu_raw) if mu_raw else 0.0
+        timestep = str(raw.get("timestep", "moss") or "moss").strip().lower()
+        if timestep not in ("moss", "uniform", "logit_normal", "slide"):
+            timestep = "moss"
+        mu_end_raw = str(raw.get("timestep_mu_end", "-0.15")).strip()
+        timestep_mu_end = float(mu_end_raw) if mu_end_raw else -0.15
+        win_raw = str(raw.get("timestep_slide_window", "0.0")).strip()
+        timestep_slide_window = float(win_raw) if win_raw else 0.0
+        if timestep_slide_window < 0.0 or timestep_slide_window >= 1.0:
+            raise ValueError("timestep_slide_window 需在 [0.0, 1.0) 范围内（0.0=全区间重心连续漂移）")
         lokr_factor = int(str(raw["lokr_factor"]).strip())
         rank_drop = float(str(raw["rank_dropout"]).strip())
         mod_drop = float(str(raw["module_dropout"]).strip())
@@ -126,7 +135,10 @@ def validate_training_params(raw: dict) -> tuple:
             "lr": lr,
             "save_every": save_every,
             "grad_acc": grad_acc,
+            "timestep": timestep,
             "timestep_mu": timestep_mu,
+            "timestep_mu_end": timestep_mu_end,
+            "timestep_slide_window": timestep_slide_window,
             "lokr_factor": lokr_factor,
             "rank_dropout": rank_drop,
             "module_dropout": mod_drop,
@@ -207,6 +219,8 @@ def build_train_command(
         "--grad_acc", str(cleaned["grad_acc"]),
         "--timestep", str(cleaned["timestep"]),
         "--timestep_mu", str(cleaned["timestep_mu"]),
+        "--timestep_mu_end", str(cleaned.get("timestep_mu_end", -0.15)),
+        "--timestep_slide_window", str(cleaned.get("timestep_slide_window", 0.0)),
         "--text_drop", str(cleaned["text_drop"]),
         "--seed", str(cleaned["seed"]),
         "--save_format", str(cleaned["save_format"]),

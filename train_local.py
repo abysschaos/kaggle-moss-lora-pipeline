@@ -50,7 +50,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.3"
+    return "1.10.4"
 
 
 APP_VERSION = _load_app_version()
@@ -525,6 +525,89 @@ def apply_compatibility_patches(trainer_dir: Path):
                     print(" [OK] Injected JSONL 'short' sampling support into caption/template.py.")
         except Exception as e:
             print(f" Warning patching template.py for JSONL short: {e}")
+
+    # 8. 为 diffusion/timestep 注入 SlideTimestep（连续逐歩滑窗 / 截断滑窗时间步采样，100% 原生注册生效）
+    ts_simple_file = trainer_dir / "src" / "kohakumoss" / "diffusion" / "timestep" / "simple.py"
+    if ts_simple_file.exists():
+        try:
+            s_content = ts_simple_file.read_text(encoding="utf-8")
+            if "MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP" not in s_content:
+                slide_cls_code = (
+                    '\n\nclass SlideTimestep:\n'
+                    '    """[MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP] Continuous per-step sliding timestep sampler (MOSS sigma = 1 - sigmoid(mu(t) + s * Z))."""\n\n'
+                    '    def __init__(\n'
+                    '        self,\n'
+                    '        mu_start: float = -0.85,\n'
+                    '        mu_end: float = -0.15,\n'
+                    '        s: float = 0.95,\n'
+                    '        shift: float = 1.0,\n'
+                    '        total_steps: int = 1000,\n'
+                    '        low_start: float = 0.001,\n'
+                    '        high_start: float = 0.999,\n'
+                    '        low_end: float = 0.001,\n'
+                    '        high_end: float = 0.999,\n'
+                    '        uniform_mix: float = 0.02,\n'
+                    '    ):\n'
+                    '        self.mu_start = float(mu_start)\n'
+                    '        self.mu_end = float(mu_end)\n'
+                    '        self.s = max(1e-4, float(s))\n'
+                    '        self.shift = bind_shift(float(shift))\n'
+                    '        self.total_steps = max(1, int(total_steps))\n'
+                    '        self.low_start = max(1e-4, min(0.999, float(low_start)))\n'
+                    '        self.high_start = max(self.low_start + 1e-4, min(1.0, float(high_start)))\n'
+                    '        self.low_end = max(1e-4, min(0.999, float(low_end)))\n'
+                    '        self.high_end = max(self.low_end + 1e-4, min(1.0, float(high_end)))\n'
+                    '        self.uniform_mix = max(0.0, min(1.0, float(uniform_mix)))\n\n'
+                    '    def sample(self, batch: int, generator: torch.Generator, step: int) -> Tensor:\n'
+                    '        progress = max(0.0, min(1.0, float(step) / float(self.total_steps)))\n'
+                    '        mu_cur = self.mu_start + (self.mu_end - self.mu_start) * progress\n'
+                    '        lo_cur = self.low_start + (self.low_end - self.low_start) * progress\n'
+                    '        hi_cur = self.high_start + (self.high_end - self.high_start) * progress\n'
+                    '        if hi_cur <= lo_cur + 1e-4:\n'
+                    '            hi_cur = min(1.0, lo_cur + 1e-4)\n'
+                    '        z = torch.randn(batch, generator=generator)\n'
+                    '        raw_sigma = 1.0 - torch.sigmoid(mu_cur + self.s * z)\n'
+                    '        sigma = lo_cur + (hi_cur - lo_cur) * raw_sigma\n'
+                    '        if self.uniform_mix > 0.0:\n'
+                    '            mix_mask = torch.rand(batch, generator=generator) < self.uniform_mix\n'
+                    '            if mix_mask.any():\n'
+                    '                u_sigma = 0.001 + 0.998 * torch.rand(batch, generator=generator)\n'
+                    '                sigma = torch.where(mix_mask, u_sigma, sigma)\n'
+                    '        return self.shift(sigma.clamp(0.001, 0.999))\n'
+                )
+                s_new = s_content.rstrip() + slide_cls_code
+                compile(s_new, str(ts_simple_file), "exec")
+                ts_simple_file.write_text(s_new, encoding="utf-8")
+                print(" [OK] Injected SlideTimestep implementation into diffusion/timestep/simple.py.")
+        except Exception as e:
+            print(f" Warning patching diffusion/timestep/simple.py: {e}")
+
+    ts_init_file = trainer_dir / "src" / "kohakumoss" / "diffusion" / "timestep" / "__init__.py"
+    if ts_init_file.exists():
+        try:
+            ti_content = ts_init_file.read_text(encoding="utf-8")
+            if "MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP" not in ti_content:
+                ti_new = ti_content.replace(
+                    "from kohakumoss.diffusion.timestep.simple import LogitNormalTimestep, UniformTimestep",
+                    "from kohakumoss.diffusion.timestep.simple import LogitNormalTimestep, SlideTimestep, UniformTimestep",
+                    1,
+                )
+                ti_new = ti_new.replace(
+                    'TIMESTEPS.add("logit_normal", LogitNormalTimestep)',
+                    'TIMESTEPS.add("logit_normal", LogitNormalTimestep)\nTIMESTEPS.add("slide", SlideTimestep)  # [MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP]',
+                    1,
+                )
+                ti_new = ti_new.replace(
+                    '"MossTimestep",',
+                    '"MossTimestep",\n    "SlideTimestep",',
+                    1,
+                )
+                if "MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP" in ti_new:
+                    compile(ti_new, str(ts_init_file), "exec")
+                    ts_init_file.write_text(ti_new, encoding="utf-8")
+                    print(" [OK] Registered 'slide' sampler in diffusion/timestep/__init__.py.")
+        except Exception as e:
+            print(f" Warning patching diffusion/timestep/__init__.py: {e}")
 
 
 def inspect_safetensors_lora(sf_path: Path) -> dict:
@@ -1705,7 +1788,13 @@ def _resolve_save_format(save_fmt: str) -> str:
     return "both"
 
 
-def _build_timestep_cfg(mode: str, mu: float) -> tuple:
+def _build_timestep_cfg(
+    mode: str,
+    mu: float,
+    mu_end: float = -0.15,
+    slide_window: float = 0.0,
+    total_steps: int = 1000,
+) -> tuple:
     """生成合规的 TIMESTEP 与 TIMESTEP_KWARGS（训练期 shift 始终锁定 1.0）。"""
     m = (mode or "moss").strip().lower()
     mu_val = float(mu)
@@ -1713,6 +1802,30 @@ def _build_timestep_cfg(mode: str, mu: float) -> tuple:
         return m, 'TIMESTEP_KWARGS = {"shift": 1.0}'
     if m == "logit_normal":
         return m, f'TIMESTEP_KWARGS = {{\n    "mu": {mu_val},\n    "s": 1.0,\n    "shift": 1.0,\n}}'
+    if m == "slide":
+        mu_e = float(mu_end)
+        win = max(0.0, float(slide_window))
+        t_steps = max(1, int(total_steps))
+        if win > 0.0:
+            w = max(0.15, min(0.95, win))
+            lo_s, hi_s = max(0.001, round(1.0 - w, 4)), 0.999
+            lo_e, hi_e = 0.001, min(0.999, round(w, 4))
+        else:
+            lo_s, hi_s, lo_e, hi_e = 0.001, 0.999, 0.001, 0.999
+        return "slide", (
+            "TIMESTEP_KWARGS = {\n"
+            f'    "mu_start": {mu_val},\n'
+            f'    "mu_end": {mu_e},\n'
+            '    "s": 0.95,\n'
+            '    "shift": 1.0,\n'
+            f'    "total_steps": {t_steps},\n'
+            f'    "low_start": {lo_s},\n'
+            f'    "high_start": {hi_s},\n'
+            f'    "low_end": {lo_e},\n'
+            f'    "high_end": {hi_e},\n'
+            '    "uniform_mix": 0.02,\n'
+            "}"
+        )
     return "moss", (
         "TIMESTEP_KWARGS = {\n"
         f'    "mu": {mu_val},\n'
@@ -1915,10 +2028,14 @@ def main():
                         help="Frozen backbone storage/compute precision (auto, int8, fp8, fp8_compute, compute)")
     parser.add_argument("--grad_acc", type=int, default=1,
                         help="Gradient accumulation steps (1=fast default; 2~4 stabilizes complex character details on 8GB)")
-    parser.add_argument("--timestep", type=str, default="moss", choices=["moss", "uniform", "logit_normal"],
-                        help="Timestep distribution: moss (1-sigmoid; higher mu=low-noise detail), uniform, or logit_normal (negative mu=low-noise detail)")
+    parser.add_argument("--timestep", type=str, default="moss", choices=["moss", "uniform", "logit_normal", "slide"],
+                        help="Timestep distribution: moss (1-sigmoid; higher mu=low-noise detail), uniform, logit_normal (negative mu=low-noise detail), or slide (continuous sliding curriculum)")
     parser.add_argument("--timestep_mu", type=float, default=-1.09,
-                        help="Mean mu for moss/logit_normal timestep sampling (moss: -1.09 style / 0.35 char; logit_normal has opposite sign)")
+                        help="Mean mu (or start mu for slide) for timestep sampling (moss: -1.09 style / 0.35 char; logit_normal has opposite sign)")
+    parser.add_argument("--timestep_mu_end", type=float, default=-0.15,
+                        help="Ending mu when --timestep slide is active (default: -0.15)")
+    parser.add_argument("--timestep_slide_window", type=float, default=0.0,
+                        help="Optional sliding window width in [0.0, 0.95] for --timestep slide (0.0=full range drift, 0.5~0.75=sliding bounds)")
     parser.add_argument("--text_drop", type=float, default=0.05,
                         help="Empty-prompt unconditional dropout probability (default: 0.05)")
     parser.add_argument("--flip", action="store_true",
@@ -2466,7 +2583,15 @@ VAE_ENCODE = {{"compile": "off"}}
     warmup_steps, schedule_cfg_str = _build_schedule_cfg(args.lr_scheduler, args.warmup_steps, effective_steps)
     grad_acc_val = max(1, int(args.grad_acc))
     timestep_mu_val = float(args.timestep_mu)
-    timestep_mode, timestep_kwargs_str = _build_timestep_cfg(args.timestep, timestep_mu_val)
+    timestep_mu_end_val = float(getattr(args, "timestep_mu_end", -0.15))
+    timestep_slide_win_val = max(0.0, float(getattr(args, "timestep_slide_window", 0.0)))
+    timestep_mode, timestep_kwargs_str = _build_timestep_cfg(
+        args.timestep,
+        timestep_mu_val,
+        mu_end=timestep_mu_end_val,
+        slide_window=timestep_slide_win_val,
+        total_steps=effective_steps,
+    )
     save_every_val = max(0, int(args.save_every))
     resolved_save_format = _resolve_save_format(args.save_format)
     weight_decay_val = max(0.0, float(args.weight_decay))
@@ -2807,6 +2932,8 @@ SAVE_FUSED_QKV = False
         "grad_acc": grad_acc_val,
         "timestep": timestep_mode,
         "timestep_mu": timestep_mu_val,
+        "timestep_mu_end": timestep_mu_end_val,
+        "timestep_slide_window": timestep_slide_win_val,
         "text_drop": text_drop_val,
         "flip": flip_val,
         "seed": seed_val,

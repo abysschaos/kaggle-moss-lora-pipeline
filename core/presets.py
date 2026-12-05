@@ -22,6 +22,8 @@ ADVANCED_DEFAULTS = {
     "wd_rules": "moss",
     "ema": "0.0",
     "timestep": "moss",
+    "timestep_mu_end": "-0.15",
+    "timestep_slide_window": "0.0",
     "text_drop": "0.10",
     "flip": False,
     "seed": "0",

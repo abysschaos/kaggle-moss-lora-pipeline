@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.4] - 2026-12-05
+
+### Added
+- **方案二 `SlideTimestep` 引擎级时间步注册补丁与双轨/GUI 完整打通（[`train_local.py`](train_local.py) / [`train_moss.py`](train_moss.py) / [`core/presets.py`](core/presets.py) / [`core/trainer_runner.py`](core/trainer_runner.py) / [`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`ui/tab_train.py`](ui/tab_train.py) / [`ui/app.py`](ui/app.py) / [`notebooks/kaggle_moss_lora_training.ipynb`](notebooks/kaggle_moss_lora_training.ipynb)）**：
+  - 双轨兼容补丁新增幂等标记 `MOSS_PIPELINE_PATCH_SLIDE_TIMESTEP`：向底层引擎 `kohakumoss/diffusion/timestep/simple.py` 注入连续逐步滑窗类 `SlideTimestep` 并在 `diffusion/timestep/__init__.py` 原生注册 `"slide"` 进 `TIMESTEPS` 注册表（引擎随更新自动重打，零锁死上游）；
+  - `SlideTimestep` 基于当前进度 `step / total_steps` 支持**全区间重心连续漂移**（`mu_start -> mu_end`）及可选**硬截断移动窗口**（`--timestep_slide_window` $> 0$ 时从前期 `[1-w, 1.0]` 线性滑至后期 `[0, w]`，内置 `uniform_mix=0.02` 全局锚点防遗忘）；
+  - 双轨 CLI 新增 `--timestep slide`、`--timestep_mu_end` 与 `--timestep_slide_window`；桌面端 Tab 1【高阶参数 -> 时间步采样】新增 `slide` 选项并在选中时动态展开终止 Mu 与滑窗宽度配置行，同步纳入任务档案持久化与云端 Payload / `.ipynb` 导出；新增单元测试覆盖补丁幂等、`SlideTimestep` 数值分布契约及 `--dry_config_check`。
+
 ## [1.10.3] - 2026-12-01
 
 ### Added
@@ -445,7 +453,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.4...HEAD
+[1.10.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...v1.10.4
 [1.10.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...v1.10.3
 [1.10.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...v1.10.2
 [1.10.1]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.0...v1.10.1

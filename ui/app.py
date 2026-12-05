@@ -306,6 +306,12 @@ class ModernLocalTrainerGUI:
         self.var_wd_rules = tk.StringVar(value=str(saved_cfg.get("wd_rules", ADVANCED_DEFAULTS["wd_rules"])))
         self.var_ema = tk.StringVar(value=str(saved_cfg.get("ema", ADVANCED_DEFAULTS["ema"])))
         self.var_timestep = tk.StringVar(value=str(saved_cfg.get("timestep", ADVANCED_DEFAULTS["timestep"])))
+        self.var_timestep_mu_end = tk.StringVar(
+            value=str(saved_cfg.get("timestep_mu_end", ADVANCED_DEFAULTS["timestep_mu_end"]))
+        )
+        self.var_timestep_slide_window = tk.StringVar(
+            value=str(saved_cfg.get("timestep_slide_window", ADVANCED_DEFAULTS["timestep_slide_window"]))
+        )
         self.var_text_drop = tk.StringVar(value=str(saved_cfg.get("text_drop", ADVANCED_DEFAULTS["text_drop"])))
         self.var_flip = tk.BooleanVar(value=bool(saved_cfg.get("flip", ADVANCED_DEFAULTS["flip"])))
         self.var_seed = tk.StringVar(value=str(saved_cfg.get("seed", ADVANCED_DEFAULTS["seed"])))
@@ -772,6 +778,8 @@ class ModernLocalTrainerGUI:
             "wd_rules": self.var_wd_rules.get(),
             "ema": self.var_ema.get().strip(),
             "timestep": self.var_timestep.get(),
+            "timestep_mu_end": self.var_timestep_mu_end.get().strip(),
+            "timestep_slide_window": self.var_timestep_slide_window.get().strip(),
             "text_drop": self.var_text_drop.get().strip(),
             "flip": bool(self.var_flip.get()),
             "seed": self.var_seed.get().strip(),
@@ -949,6 +957,11 @@ class ModernLocalTrainerGUI:
                     self.cb_mu.config(state="disabled")
                 else:
                     self.cb_mu.config(state="normal")
+            if hasattr(self, "slide_row") and hasattr(self, "aug_row"):
+                if ts_mode == "slide":
+                    self.slide_row.pack(fill=tk.X, pady=(0, 5), before=self.aug_row)
+                else:
+                    self.slide_row.pack_forget()
 
             from core.config_store import can_enable_teacher_distill, is_low_vram_preview_blocked
 
@@ -1029,6 +1042,10 @@ class ModernLocalTrainerGUI:
         self.var_wd_rules.set(ADVANCED_DEFAULTS["wd_rules"])
         self.var_ema.set(ADVANCED_DEFAULTS["ema"])
         self.var_timestep.set(ADVANCED_DEFAULTS["timestep"])
+        if hasattr(self, "var_timestep_mu_end"):
+            self.var_timestep_mu_end.set(ADVANCED_DEFAULTS["timestep_mu_end"])
+        if hasattr(self, "var_timestep_slide_window"):
+            self.var_timestep_slide_window.set(ADVANCED_DEFAULTS["timestep_slide_window"])
         self.var_text_drop.set(ADVANCED_DEFAULTS["text_drop"])
         self.var_flip.set(ADVANCED_DEFAULTS["flip"])
         self.var_seed.set(ADVANCED_DEFAULTS["seed"])
@@ -1109,6 +1126,10 @@ class ModernLocalTrainerGUI:
             "weight_decay": self.var_weight_decay,
             "timestep": self.var_timestep,
         }
+        if hasattr(self, "var_timestep_mu_end"):
+            var_map["timestep_mu_end"] = self.var_timestep_mu_end
+        if hasattr(self, "var_timestep_slide_window"):
+            var_map["timestep_slide_window"] = self.var_timestep_slide_window
         if hasattr(self, "var_resample"):
             var_map["resample"] = self.var_resample
         if hasattr(self, "var_background"):
@@ -4251,7 +4272,7 @@ class ModernLocalTrainerGUI:
             self.var_tune, self.var_lokr_factor, self.var_lokr_full_matrix, self.var_lokr_decompose_both,
             self.var_train_norms, self.var_rank_dropout, self.var_module_dropout, self.var_input_dropout,
             self.var_optimizer, self.var_lr_scheduler, self.var_warmup_steps, self.var_weight_decay,
-            self.var_wd_rules, self.var_ema, self.var_timestep, self.var_text_drop, self.var_flip,
+            self.var_wd_rules, self.var_ema, self.var_timestep, self.var_timestep_mu_end, self.var_timestep_slide_window, self.var_text_drop, self.var_flip,
             self.var_seed, self.var_save_format,
             self.var_caption_template, self.var_caption_p_nl, self.var_caption_variants,
             self.var_int8_compute, self.var_compile_mode, self.var_step_release,
@@ -4607,6 +4628,10 @@ class ModernLocalTrainerGUI:
             self.var_wd_rules.set(str(clean_cfg.get("wd_rules", ADVANCED_DEFAULTS["wd_rules"])))
             self.var_ema.set(str(clean_cfg.get("ema", ADVANCED_DEFAULTS["ema"])))
             self.var_timestep.set(str(clean_cfg.get("timestep", ADVANCED_DEFAULTS["timestep"])))
+            if hasattr(self, "var_timestep_mu_end"):
+                self.var_timestep_mu_end.set(str(clean_cfg.get("timestep_mu_end", ADVANCED_DEFAULTS["timestep_mu_end"])))
+            if hasattr(self, "var_timestep_slide_window"):
+                self.var_timestep_slide_window.set(str(clean_cfg.get("timestep_slide_window", ADVANCED_DEFAULTS["timestep_slide_window"])))
             self.var_text_drop.set(str(clean_cfg.get("text_drop", ADVANCED_DEFAULTS["text_drop"])))
             self.var_flip.set(bool(clean_cfg.get("flip", ADVANCED_DEFAULTS["flip"])))
             self.var_seed.set(str(clean_cfg.get("seed", ADVANCED_DEFAULTS["seed"])))

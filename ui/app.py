@@ -26,6 +26,7 @@ from core import (
     MACHINE_ENV_KEYS,
     MODEL_CATALOG,
     NO_WINDOW,
+    OperationCancelledError,
     PRESETS,
     PROFILE_CATEGORIES,
     PROJECT_ROOT,
@@ -184,7 +185,11 @@ class ModernLocalTrainerGUI:
         self._cloud_busy = False
         self._cloud_cancel_event = None
         self._cloud_active_proc = None
+        self._cloud_active_procs = set()
         self._cloud_proc_lock = threading.Lock()
+        self._cloud_worker_gen = 0
+        self._cloud_cancel_watchdog = None
+        self._cloud_task_kind = ""
         self._cloud_poll_job = None
         self._kaggle_cli_info = None
         self._ui_queue = queue.SimpleQueue()
@@ -833,17 +838,32 @@ class ModernLocalTrainerGUI:
     def on_closing(self):
         """关闭主窗口前保存本机配置，并在训练未停机时弹窗防误触确认强杀。"""
         self.save_local_config()
+        if getattr(self, "_cloud_cancel_watchdog", None) is not None:
+            try:
+                self.root.after_cancel(self._cloud_cancel_watchdog)
+            except Exception:
+                pass
+            self._cloud_cancel_watchdog = None
         if getattr(self, "_cloud_cancel_event", None) is not None:
             try:
                 self._cloud_cancel_event.set()
             except Exception:
                 pass
         with getattr(self, "_cloud_proc_lock", threading.Lock()):
+            cprocs = []
             active_cproc = getattr(self, "_cloud_active_proc", None)
-        if active_cproc is not None:
+            if active_cproc is not None:
+                cprocs.append(active_cproc)
+            for cp in getattr(self, "_cloud_active_procs", ()):
+                if cp is not None and cp not in cprocs:
+                    cprocs.append(cp)
+            self._cloud_active_proc = None
+            if hasattr(self, "_cloud_active_procs"):
+                self._cloud_active_procs.clear()
+        for cp in cprocs:
             try:
-                force_kill_process_tree(active_cproc.pid)
-                active_cproc.kill()
+                force_kill_process_tree(cp.pid)
+                cp.kill()
             except Exception:
                 pass
         if self._cloud_poll_job is not None:
@@ -2850,8 +2870,15 @@ class ModernLocalTrainerGUI:
             except Exception:
                 pass
 
-    def _set_cloud_busy(self, busy: bool):
+    def _set_cloud_busy(self, busy: bool, task_kind: str = ""):
         self._cloud_busy = busy
+        if not busy and getattr(self, "_cloud_cancel_watchdog", None) is not None:
+            try:
+                self.root.after_cancel(self._cloud_cancel_watchdog)
+            except Exception:
+                pass
+            self._cloud_cancel_watchdog = None
+        self._cloud_task_kind = task_kind if busy else ""
         state = tk.DISABLED if busy else tk.NORMAL
         for btn in getattr(self, "cloud_action_buttons", []):
             try:
@@ -2861,31 +2888,107 @@ class ModernLocalTrainerGUI:
         stop_btn = getattr(self, "btn_cloud_stop_upload", None)
         if stop_btn is not None:
             try:
-                stop_btn.config(state=tk.NORMAL if busy else tk.DISABLED)
+                if busy:
+                    stop_txt_map = {
+                        "pull": "🛑 强制中止拉回权重",
+                        "upload": "🛑 强制中止当前图集上传",
+                        "deploy": "🛑 强制中止云端上传 / 部署",
+                    }
+                    stop_btn.config(
+                        state=tk.NORMAL,
+                        text=stop_txt_map.get(task_kind, "🛑 强制中止当前云端任务"),
+                    )
+                else:
+                    stop_btn.config(
+                        state=tk.DISABLED,
+                        text="🛑 强制中止当前上传 / 拉回权重 / 云端任务",
+                    )
             except Exception:
                 pass
         if not busy:
             self._sync_cloud_source_buttons()
 
     def _register_cloud_proc(self, proc):
+        should_kill_now = False
         with getattr(self, "_cloud_proc_lock", threading.Lock()):
-            self._cloud_active_proc = proc
+            if proc is None:
+                self._cloud_active_proc = None
+                if hasattr(self, "_cloud_active_procs"):
+                    alive = set()
+                    for p in self._cloud_active_procs:
+                        try:
+                            if p.poll() is None:
+                                alive.add(p)
+                        except Exception:
+                            pass
+                    self._cloud_active_procs = alive
+            elif self._is_cloud_cancelled():
+                should_kill_now = True
+            else:
+                self._cloud_active_proc = proc
+                if hasattr(self, "_cloud_active_procs"):
+                    self._cloud_active_procs.add(proc)
+        if should_kill_now and proc is not None:
+            try:
+                force_kill_process_tree(proc.pid)
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def _is_cloud_cancelled(self) -> bool:
         ev = getattr(self, "_cloud_cancel_event", None)
         return bool(ev is not None and ev.is_set())
 
+    def _recover_stuck_cloud_cancel(self, expected_gen: int):
+        """取消兜底看门狗：若后台线程因外部库阻塞未在 4 秒内退出，则强杀残留句柄并强制回弹界面按钮。"""
+        self._cloud_cancel_watchdog = None
+        if not getattr(self, "_cloud_busy", False) or getattr(self, "_cloud_worker_gen", 0) != expected_gen:
+            return
+        with getattr(self, "_cloud_proc_lock", threading.Lock()):
+            leftover = []
+            if getattr(self, "_cloud_active_proc", None) is not None:
+                leftover.append(self._cloud_active_proc)
+            for p in getattr(self, "_cloud_active_procs", ()):
+                if p is not None and p not in leftover:
+                    leftover.append(p)
+            self._cloud_active_proc = None
+            if hasattr(self, "_cloud_active_procs"):
+                self._cloud_active_procs.clear()
+        for p in leftover:
+            try:
+                force_kill_process_tree(p.pid)
+            except Exception:
+                pass
+            try:
+                p.kill()
+            except Exception:
+                pass
+        self._cloud_worker_gen = expected_gen + 1
+        self.monitor.log("\n⚠️ [取消兜底] 后台传输线程关闭较慢，已强制释放界面锁并恢复全部操作按钮。\n")
+        self.var_cloud_job_status.set("🟡 已强制中止并恢复界面按钮")
+        self._set_cloud_busy(False)
+
     def cloud_stop_active_upload(self):
-        """一键中止当前正在执行的图集上传（强杀 curl/kaggle 进程）并阻止后续顺延或推任务。"""
+        """一键强制中止当前正在执行的图集上传、权重拉回或内核推送进程树，并阻止后续顺延或弹窗。"""
         if not getattr(self, "_cloud_busy", False):
             return
         ev = getattr(self, "_cloud_cancel_event", None)
         if ev is not None:
             ev.set()
         with getattr(self, "_cloud_proc_lock", threading.Lock()):
-            proc = getattr(self, "_cloud_active_proc", None)
+            procs_to_kill = []
+            if getattr(self, "_cloud_active_proc", None) is not None:
+                procs_to_kill.append(self._cloud_active_proc)
+            for p in getattr(self, "_cloud_active_procs", ()):
+                if p is not None and p not in procs_to_kill:
+                    procs_to_kill.append(p)
             self._cloud_active_proc = None
-        if proc is not None:
+            if hasattr(self, "_cloud_active_procs"):
+                self._cloud_active_procs.clear()
+        for proc in procs_to_kill:
             try:
                 force_kill_process_tree(proc.pid)
             except Exception:
@@ -2897,26 +3000,50 @@ class ModernLocalTrainerGUI:
         stop_btn = getattr(self, "btn_cloud_stop_upload", None)
         if stop_btn is not None:
             try:
-                stop_btn.config(state=tk.DISABLED)
+                stop_btn.config(state=tk.DISABLED, text="⏳ 正在强制中止并清理...")
             except Exception:
                 pass
-        self.monitor.log("\n🛑 [手动停止] 已中止当前上传进程并取消后续云端部署步骤。\n")
-        self.var_cloud_job_status.set("🟡 已手动停止当前上传")
+        is_pull = getattr(self, "_cloud_task_kind", "") == "pull"
+        if is_pull:
+            self.monitor.log("\n🛑 [手动中止] 正在强制终止云端权重拉回进程并清理临时分片...\n")
+            self.var_cloud_job_status.set("🟡 正在强制中止拉回权重...")
+        else:
+            self.monitor.log("\n🛑 [手动停止] 已中止当前上传/云端进程并取消后续步骤。\n")
+            self.var_cloud_job_status.set("🟡 已手动停止当前任务")
+        cur_gen = getattr(self, "_cloud_worker_gen", 0)
+        if getattr(self, "_cloud_cancel_watchdog", None) is not None:
+            try:
+                self.root.after_cancel(self._cloud_cancel_watchdog)
+            except Exception:
+                pass
+        try:
+            self._cloud_cancel_watchdog = self.root.after(
+                4000, lambda g=cur_gen: self._recover_stuck_cloud_cancel(g)
+            )
+        except Exception:
+            self._cloud_cancel_watchdog = None
 
-    def _run_cloud_worker(self, start_status: str, fn):
+    cloud_stop_active_task = cloud_stop_active_upload
+
+    def _run_cloud_worker(self, start_status: str, fn, task_kind: str = "cloud"):
         """在后台守护线程安全执行云端耗时操作并防重入，所有 UI 更新均经由 _enqueue_ui 回流主线程。"""
         if self._cloud_busy:
-            messagebox.showinfo("云端操作进行中", "当前已有云端任务正在上传、推送或拉取中，请等待右侧日志提示完成。")
+            messagebox.showinfo("云端操作进行中", "当前已有云端任务正在上传、推送或拉取中，请等待右侧日志提示完成或点击停止。")
             return
+        self._cloud_worker_gen = getattr(self, "_cloud_worker_gen", 0) + 1
+        my_gen = self._cloud_worker_gen
         self._cloud_cancel_event = threading.Event()
         self._register_cloud_proc(None)
-        self._set_cloud_busy(True)
+        self._set_cloud_busy(True, task_kind=task_kind)
         if start_status:
             self.var_cloud_job_status.set(start_status)
 
         def _worker():
             try:
                 fn()
+            except OperationCancelledError:
+                cancel_txt = "🟡 已强制中止拉回云端权重" if task_kind == "pull" else "🟡 已手动停止当前上传"
+                self._enqueue_ui(lambda t=cancel_txt: self.var_cloud_job_status.set(t))
             except Exception as err:
                 if not self._is_cloud_cancelled():
                     self._enqueue_ui(lambda e=err: self.monitor.log(f"❌ [云端操作异常] {e}\n"))
@@ -2924,7 +3051,10 @@ class ModernLocalTrainerGUI:
                     self._enqueue_ui(lambda e=err: messagebox.showerror("云端操作异常", str(e)))
             finally:
                 self._register_cloud_proc(None)
-                self._enqueue_ui(lambda: self._set_cloud_busy(False))
+                def _release_if_current(g=my_gen):
+                    if getattr(self, "_cloud_worker_gen", 0) == g:
+                        self._set_cloud_busy(False)
+                self._enqueue_ui(_release_if_current)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3204,7 +3334,7 @@ class ModernLocalTrainerGUI:
                     self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传至 HF 私有仓库失败，请查看控制台报错"))
                     self._enqueue_ui(lambda m=repo_or_err: messagebox.showerror("HF 私有仓上传失败", m))
 
-            self._run_cloud_worker(f"⏳ 正在上传本地图集至 HF 私有仓 {repo_id}...", _hf_worker)
+            self._run_cloud_worker(f"⏳ 正在上传本地图集至 HF 私有仓 {repo_id}...", _hf_worker, task_kind="upload")
             return
 
         if not self._check_dataset_inputs_ready():
@@ -3244,7 +3374,7 @@ class ModernLocalTrainerGUI:
                     self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 上传至 Cloudflare R2 失败，请查看控制台报错"))
                     self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("Cloudflare R2 上传失败", m))
 
-            self._run_cloud_worker("⏳ 正在打包并上传至 Cloudflare R2 私有存储...", _r2_worker)
+            self._run_cloud_worker("⏳ 正在打包并上传至 Cloudflare R2 私有存储...", _r2_worker, task_kind="upload")
             return
 
         if src == "url":
@@ -3283,7 +3413,7 @@ class ModernLocalTrainerGUI:
                     self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 外链图集上传失败，请查看控制台报错"))
                     self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("外链上传失败", m))
 
-            self._run_cloud_worker("⏳ 正在打包并上传图集至外链中转站（成功 1 站即止）...", _url_worker)
+            self._run_cloud_worker("⏳ 正在打包并上传图集至外链中转站（成功 1 站即止）...", _url_worker, task_kind="upload")
             return
 
         ident = self._resolve_kaggle_identity(require_creds=True)
@@ -3296,7 +3426,17 @@ class ModernLocalTrainerGUI:
         def _worker():
             log_cb = lambda s: self._enqueue_ui(lambda txt=s: self.monitor.log(txt))
             log_cb(f"\n[云端流水线 1/2] 正在打包本地图集为 Kaggle 私有数据集 {ds_id}...\n")
-            stage_dir, stats = stage_dataset_bundle(raw_params, username, ds_slug)
+            try:
+                stage_dir, stats = stage_dataset_bundle(
+                    raw_params,
+                    username,
+                    ds_slug,
+                    cancel_event=self._cloud_cancel_event,
+                    on_log=log_cb,
+                )
+            except OperationCancelledError:
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                return
             log_cb(
                 f"[图集打包完成] 模式={stats['mode']} | {stats['images']} 张图 / {stats['captions']} 份标注 "
                 f"| 约 {stats['total_mb']} MB -> {stage_dir}\n"
@@ -3319,7 +3459,7 @@ class ModernLocalTrainerGUI:
                 self._enqueue_ui(lambda m=msg: self.var_cloud_job_status.set("🔴 图集上传失败，请查看控制台报错"))
                 self._enqueue_ui(lambda m=msg: messagebox.showerror("图集上传失败", m))
 
-        self._run_cloud_worker(f"⏳ 正在打包并上传图集 {ds_id}...", _worker)
+        self._run_cloud_worker(f"⏳ 正在打包并上传图集 {ds_id}...", _worker, task_kind="upload")
 
     def _confirm_cloud_batch_sanity(self, cleaned: dict, cloud_opts: dict) -> bool:
         """推送/导出至 Kaggle 双卡 T4 DDP 前拦截潜在过曝配置，提供一键双卡重算或强推选择。"""
@@ -3411,6 +3551,8 @@ class ModernLocalTrainerGUI:
             accelerator=cloud_opts["accelerator"],
             cli_info=self._kaggle_cli_info,
             on_log=log_cb,
+            cancel_event=self._cloud_cancel_event,
+            on_proc=self._register_cloud_proc,
         )
         if ok:
             self._enqueue_ui(
@@ -3430,6 +3572,8 @@ class ModernLocalTrainerGUI:
                     f"{body}\n\n{m}\n\n可在第 4 步开启【自动轮询 (30s)】或点【📜 拉取云端日志】追踪进度：\n{u}",
                 )
             )
+        elif self._is_cloud_cancelled():
+            self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前云端推送"))
         else:
             self._enqueue_ui(lambda fs=fail_status: self.var_cloud_job_status.set(fs))
             self._enqueue_ui(lambda m=msg: messagebox.showerror("推送训练任务失败", m))
@@ -3468,17 +3612,27 @@ class ModernLocalTrainerGUI:
             if src == "url" and not cloud_opts.get("dataset_url"):
                 ok_ext, url_or_err, _ext_stats = self._upload_external_step(raw_params, ds_slug, log_cb)
                 if not ok_ext:
-                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 自动上传外链图集失败，已中止推送"))
-                    self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("外链上传失败", m))
+                    if self._is_cloud_cancelled():
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                    else:
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 自动上传外链图集失败，已中止推送"))
+                        self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("外链上传失败", m))
                     return
                 cloud_opts["dataset_url"] = url_or_err
             elif src == "r2" and not cloud_opts.get("dataset_url"):
                 ok_r2, url_or_err, _r2_stats = self._upload_r2_step(raw_params, r2_cfg, ds_slug, log_cb)
                 if not ok_r2:
-                    self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 自动上传 R2 图集失败，已中止推送"))
-                    self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("R2 上传失败", m))
+                    if self._is_cloud_cancelled():
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                    else:
+                        self._enqueue_ui(lambda: self.var_cloud_job_status.set("🔴 自动上传 R2 图集失败，已中止推送"))
+                        self._enqueue_ui(lambda m=url_or_err: messagebox.showerror("R2 上传失败", m))
                     return
                 cloud_opts["dataset_url"] = url_or_err
+
+            if self._is_cloud_cancelled():
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+                return
 
             if src == "hf":
                 src_note = f"🤗 云端直拉 HF: {cloud_opts.get('hf_dataset_repo')}"
@@ -3499,7 +3653,7 @@ class ModernLocalTrainerGUI:
                 log_cb=log_cb,
             )
 
-        self._run_cloud_worker("⏳ 正在推送训练内核至 Kaggle...", _worker)
+        self._run_cloud_worker("⏳ 正在推送训练内核至 Kaggle...", _worker, task_kind="deploy")
 
     def _prepare_cloud_deploy_request(self):
         """校验数据源、Kaggle 身份与训练超参数，并确认云端等效 Batch 后返回部署上下文。"""
@@ -3671,7 +3825,17 @@ class ModernLocalTrainerGUI:
             }
 
         log_cb(f"\n{'='*70}\n🚀 [一键云端流水线] 1/2 打包并上传图集 -> {ds_id}\n")
-        ds_stage, stats = stage_dataset_bundle(raw_params, username, ds_slug)
+        try:
+            ds_stage, stats = stage_dataset_bundle(
+                raw_params,
+                username,
+                ds_slug,
+                cancel_event=self._cloud_cancel_event,
+                on_log=log_cb,
+            )
+        except OperationCancelledError:
+            self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止当前上传"))
+            return False, {}
         ok_ds, msg_ds = upload_kaggle_dataset(
             ds_stage,
             ds_id,
@@ -3726,7 +3890,7 @@ class ModernLocalTrainerGUI:
             "url": "⏳ 正在执行外链中转（成功 1 站即止）+ 推云端直拉开炼...",
             "local": "⏳ 全自动流水线执行中：传图集 + 推云端...",
         }
-        self._run_cloud_worker(title_map.get(ctx["src"], title_map["local"]), _worker)
+        self._run_cloud_worker(title_map.get(ctx["src"], title_map["local"]), _worker, task_kind="deploy")
 
     def cloud_push_interactive_notebook(self):
         """打包并推送为 `--no-run` 交互式 `.ipynb` Notebook，绕过 Kaggle 后台批处理排队池并打开编辑页直接 Run All。"""
@@ -3764,6 +3928,8 @@ class ModernLocalTrainerGUI:
                 cli_info=self._kaggle_cli_info,
                 on_log=log_cb,
                 no_run=True,
+                cancel_event=self._cloud_cancel_event,
+                on_proc=self._register_cloud_proc,
             )
             if ok:
                 accel_lbl = ctx["cloud_opts"]["accelerator"]
@@ -3794,11 +3960,13 @@ class ModernLocalTrainerGUI:
                         f"4. 点击顶部 【Run All】 按钮即可直接在交互式 GPU 池开机训练！",
                     )
                 )
+            elif self._is_cloud_cancelled():
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已手动停止免排队推送"))
             else:
                 self._enqueue_ui(lambda fs=meta["fail_status"]: self.var_cloud_job_status.set(fs))
                 self._enqueue_ui(lambda m=msg: messagebox.showerror("推送免排队交互 Notebook 失败", m))
 
-        self._run_cloud_worker("⏳ 正在同步数据并免排队保存为交互式 Notebook...", _worker)
+        self._run_cloud_worker("⏳ 正在同步数据并免排队保存为交互式 Notebook...", _worker, task_kind="deploy")
 
     def cloud_refresh_status(self, silent: bool = False):
         ident = self._resolve_kaggle_identity(require_creds=True) if not silent else None
@@ -3980,7 +4148,12 @@ class ModernLocalTrainerGUI:
                 cli_info=self._kaggle_cli_info,
                 on_log=log_cb,
                 pull_scope=pull_scope,
+                cancel_event=self._cloud_cancel_event,
+                on_proc=self._register_cloud_proc,
             )
+            if res.get("cancelled") or self._is_cloud_cancelled():
+                self._enqueue_ui(lambda: self.var_cloud_job_status.set("🟡 已强制中止拉回云端权重"))
+                return
             if not res.get("ok"):
                 err = res.get("error", "拉回失败，请先点击【刷新云端状态】确认云端任务是否显示 COMPLETE。")
                 self._enqueue_ui(lambda m=err: self.var_cloud_job_status.set("🔴 拉回云端产物失败"))
@@ -4003,7 +4176,7 @@ class ModernLocalTrainerGUI:
 
             self._enqueue_ui(_on_ok)
 
-        self._run_cloud_worker(f"⏳ 正在按需拉回并解压 {kn_id} ({scope_label})...", _worker)
+        self._run_cloud_worker(f"⏳ 正在按需拉回并解压 {kn_id} ({scope_label})...", _worker, task_kind="pull")
 
     def cloud_export_manual_bundle(self):
         src = self._cloud_source()

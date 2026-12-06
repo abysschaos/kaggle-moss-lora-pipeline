@@ -20,7 +20,7 @@ def _smart_press_bg(bg: str) -> str:
 
 
 class FlatButton(tk.Button):
-    """零闪烁暗色扁平按钮：锁定无边框、无焦点虚线、自定义悬停与按压稳态背景色。"""
+    """零闪烁暗色扁平按钮：锁定无边框、无焦点虚线、自定义悬停与按压稳态背景色，并在状态切换/释放后可靠回弹。"""
 
     def __init__(self, parent, bg=None, fg=None, hover_bg=None, pressed_bg=None, **kwargs):
         c = PALETTE
@@ -30,6 +30,7 @@ class FlatButton(tk.Button):
         self._base_fg = base_fg
         self._hover_bg = hover_bg or adjust_hex_color(base_bg, 14)
         self._pressed_bg = pressed_bg or _smart_press_bg(base_bg)
+        self._hovered = False
 
         kwargs.setdefault("relief", tk.FLAT)
         kwargs.setdefault("overrelief", tk.FLAT)
@@ -45,6 +46,29 @@ class FlatButton(tk.Button):
 
         self.bind("<Enter>", self._on_enter, add="+")
         self.bind("<Leave>", self._on_leave, add="+")
+        self.bind("<ButtonRelease-1>", self._on_release, add="+")
+
+    def configure(self, cnf=None, **kw):
+        res = super().configure(cnf, **kw)
+        has_state = "state" in kw or (isinstance(cnf, dict) and "state" in cnf)
+        if has_state:
+            try:
+                cur_state = str(self.cget("state"))
+                if cur_state == "disabled":
+                    self._hovered = False
+                    super().configure(bg=self._base_bg, relief=tk.FLAT, cursor="arrow")
+                else:
+                    super().configure(
+                        bg=self._base_bg,
+                        fg=self._base_fg,
+                        relief=tk.FLAT,
+                        cursor="hand2",
+                    )
+            except Exception:
+                pass
+        return res
+
+    config = configure
 
     def set_colors(self, bg: str, fg: str = None, hover_bg: str = None, pressed_bg: str = None):
         """运行期无闪烁更新按钮颜色（用于运行态切换与当前激活预设高亮）。"""
@@ -53,19 +77,27 @@ class FlatButton(tk.Button):
             self._base_fg = fg
         self._hover_bg = hover_bg or adjust_hex_color(bg, 14)
         self._pressed_bg = pressed_bg or _smart_press_bg(bg)
-        self.configure(
+        super().configure(
             bg=self._base_bg,
             fg=self._base_fg,
             activebackground=self._pressed_bg,
             activeforeground=self._base_fg,
+            relief=tk.FLAT,
         )
 
     def _on_enter(self, _event=None):
+        self._hovered = True
         if str(self.cget("state")) != "disabled":
-            self.configure(bg=self._hover_bg)
+            super().configure(bg=self._hover_bg)
 
     def _on_leave(self, _event=None):
-        self.configure(bg=self._base_bg)
+        self._hovered = False
+        super().configure(bg=self._base_bg, relief=tk.FLAT)
+
+    def _on_release(self, _event=None):
+        is_disabled = str(self.cget("state")) == "disabled"
+        target_bg = self._hover_bg if (self._hovered and not is_disabled) else self._base_bg
+        super().configure(bg=target_bg, relief=tk.FLAT)
 
 
 class ToggleButton(tk.Label):

@@ -50,7 +50,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.4"
+    return "1.10.5"
 
 
 APP_VERSION = _load_app_version()

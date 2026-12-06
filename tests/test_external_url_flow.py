@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from core import (
     PROJECT_ROOT as CORE_ROOT,
+    OperationCancelledError,
     build_cloud_config_payload,
     cleanup_workspace_staging,
     derive_interactive_kernel_slug,
@@ -1257,6 +1258,224 @@ class ExternalUrlFlowTests(unittest.TestCase):
         )
         parsed = json.loads(proc.stdout)
         self.assertTrue(parsed.get("keep_cloud_resume"))
+
+    def test_pull_outputs_cancel_kills_process_skips_fallbacks_and_cleans_partials(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_proj = root / "proj"
+            out_dir = fake_proj / "output"
+            fake_cli = {"found": True, "cmd": ["kaggle"], "exe_path": "kaggle", "version": "2.2.5", "source": "test"}
+
+            cancel_ev = threading.Event()
+            seen_procs = []
+            popen_cmds = []
+            logs = []
+
+            class _SlowPullPopen:
+                def __init__(self, cmd, **kwargs):
+                    popen_cmds.append(list(cmd))
+                    p_idx = cmd.index("-p") + 1
+                    dl_target = Path(cmd[p_idx])
+                    part = dl_target / "runs" / "moss" / "pull_cancel_lora" / "export" / "big.safetensors.kaggle-partial"
+                    part.parent.mkdir(parents=True, exist_ok=True)
+                    part.write_text("partial", encoding="utf-8")
+                    self.pid = 55443
+                    self.stdout = io.BytesIO(b"downloading chunk...\n")
+                    self._killed = False
+
+                def poll(self):
+                    return -99 if self._killed else None
+
+                def kill(self):
+                    self._killed = True
+
+                def wait(self, timeout=None):
+                    return -99
+
+            def _cancel_soon():
+                time.sleep(0.1)
+                cancel_ev.set()
+
+            threading.Thread(target=_cancel_soon, daemon=True).start()
+            with (
+                mock.patch("core.kaggle_bridge.PROJECT_ROOT", fake_proj),
+                mock.patch("core.kaggle_bridge.force_kill_process_tree") as m_kill,
+                mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=lambda *a, **kw: _SlowPullPopen(*a, **kw)),
+            ):
+                res = pull_and_extract_kaggle_outputs(
+                    "user/slow-kernel",
+                    "pull_cancel_lora",
+                    str(out_dir),
+                    cli_info=fake_cli,
+                    on_log=logs.append,
+                    pull_scope="comfy",
+                    cancel_event=cancel_ev,
+                    on_proc=seen_procs.append,
+                )
+
+            self.assertFalse(res.get("ok"))
+            self.assertTrue(res.get("cancelled"), res)
+            self.assertEqual(len(popen_cmds), 1)
+            m_kill.assert_called_with(55443)
+            self.assertIsNotNone(seen_procs[0])
+            self.assertIsNone(seen_procs[-1])
+            dl_dir = fake_proj / "workspace" / "kaggle_outputs" / "pull_cancel_lora"
+            self.assertEqual(list(dl_dir.rglob("*.kaggle-partial")), [])
+
+    def test_hf_upload_real_package_runs_in_killable_subprocess_and_cancels(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = root / "ds"
+            ds.mkdir()
+            (ds / "sample.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"h" * 64)
+            (ds / "sample.txt").write_text("painted style", encoding="utf-8")
+            _, raw = _sample_cleaned_and_raw(ds)
+
+            fake_real_hf = types.ModuleType("huggingface_hub")
+            fake_real_hf.__file__ = str(root / "site-packages" / "huggingface_hub" / "__init__.py")
+
+            cancel_ev = threading.Event()
+            seen_procs = []
+            seen_cmds = []
+            seen_envs = []
+
+            class _SlowHfPopen:
+                def __init__(self, cmd, **kwargs):
+                    seen_cmds.append(list(cmd))
+                    seen_envs.append(dict(kwargs.get("env") or {}))
+                    self.pid = 66554
+                    self.stdout = io.BytesIO(b"[HF] uploading...\n")
+                    self._killed = False
+
+                def poll(self):
+                    return -99 if self._killed else None
+
+                def kill(self):
+                    self._killed = True
+
+                def wait(self, timeout=None):
+                    return -99
+
+            def _cancel_soon():
+                time.sleep(0.1)
+                cancel_ev.set()
+
+            threading.Thread(target=_cancel_soon, daemon=True).start()
+            with (
+                mock.patch.dict(sys.modules, {"huggingface_hub": fake_real_hf}),
+                mock.patch("core.kaggle_bridge._resolve_hf_hub_python", return_value="C:/Python312/python.exe"),
+                mock.patch("core.kaggle_bridge.force_kill_process_tree") as m_kill,
+                mock.patch("core.kaggle_bridge.subprocess.Popen", side_effect=lambda *a, **kw: _SlowHfPopen(*a, **kw)),
+            ):
+                ok, msg, _stats = upload_dataset_to_hf_repo(
+                    raw,
+                    repo_id="alice/private-style",
+                    hf_token="hf_test_subproc_tok",
+                    stage_root=root / "hf_stage",
+                    cancel_event=cancel_ev,
+                    on_proc=seen_procs.append,
+                )
+
+            self.assertFalse(ok)
+            self.assertIn("手动停止", msg)
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertEqual(seen_cmds[0][0], "C:/Python312/python.exe")
+            self.assertEqual(seen_envs[0].get("HF_HUB_DISABLE_XET"), "1")
+            self.assertIsNone(seen_envs[0].get("HF_XET_HIGH_PERFORMANCE"))
+            self.assertIn("CommitOperationAdd", seen_cmds[0][3])
+            self.assertIn("create_commit", seen_cmds[0][3])
+            m_kill.assert_called_with(66554)
+            self.assertIsNotNone(seen_procs[0])
+            self.assertIsNone(seen_procs[-1])
+
+    def test_stage_external_dataset_zip_uses_stored_for_images_and_aborts_on_cancel(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = root / "ds"
+            ds.mkdir()
+            (ds / "img1.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"a" * 128)
+            (ds / "img1.txt").write_text("clean style lighting", encoding="utf-8")
+            (ds / "img2.bmp").write_bytes(b"BM" + b"\x00" * 128)
+            (ds / "img2.txt").write_text("pixel sprite", encoding="utf-8")
+            _, raw = _sample_cleaned_and_raw(ds)
+
+            stage_dir = root / "stg"
+            zip_path, stats = stage_external_dataset_zip(raw, dataset_slug="fast-zip", stage_root=stage_dir)
+            self.assertTrue(zip_path.is_file())
+            self.assertEqual(stats["images"], 2)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                infos = {info.filename: info for info in zf.infolist()}
+                self.assertEqual(infos["images/sample_0001.jpg"].compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(infos["images/sample_0002.bmp"].compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(infos["images/sample_0001.txt"].compress_type, zipfile.ZIP_DEFLATED)
+
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            with self.assertRaises(OperationCancelledError):
+                stage_external_dataset_zip(raw, dataset_slug="abort-zip", stage_root=stage_dir, cancel_event=cancel_ev)
+            self.assertFalse((stage_dir / "abort-zip_direct.zip").exists())
+            self.assertFalse((stage_dir / "abort-zip_ext_stage").exists())
+
+    def test_gui_pull_stop_and_flatbutton_bounce_and_spawn_after_cancel(self):
+        import tkinter as tk
+        from ui.app import ModernLocalTrainerGUI
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No GUI display available: {exc}")
+            return
+
+        root.withdraw()
+        app = None
+        try:
+            with mock.patch("ui.app.save_local_config"), mock.patch("ui.app.messagebox.showinfo"):
+                app = ModernLocalTrainerGUI(root)
+
+                # 1) 测试 _set_cloud_busy(..., task_kind="pull") 与按钮禁用/回弹恢复
+                app._cloud_cancel_event = threading.Event()
+                app._cloud_worker_gen = 5
+                app._set_cloud_busy(True, task_kind="pull")
+                self.assertEqual(str(app.btn_cloud_pull.cget("state")), "disabled")
+                self.assertEqual(str(app.btn_cloud_pull.cget("cursor")), "arrow")
+                self.assertEqual(str(app.btn_cloud_stop_upload.cget("state")), "normal")
+                self.assertIn("强制中止拉回权重", app.btn_cloud_stop_upload.cget("text"))
+
+                # 2) 已取消后延迟注册的残留子进程须立即被强杀，绝不残留
+                app._cloud_cancel_event.set()
+                late_proc = mock.Mock(pid=88991)
+                with mock.patch("ui.app.force_kill_process_tree") as m_late_kill:
+                    app._register_cloud_proc(late_proc)
+                m_late_kill.assert_called_once_with(88991)
+                late_proc.kill.assert_called_once()
+                self.assertEqual(len(app._cloud_active_procs), 0)
+
+                # 3) 取消看门狗超时兜底后按钮全量回弹恢复正常
+                app._recover_stuck_cloud_cancel(5)
+                self.assertFalse(app._cloud_busy)
+                self.assertEqual(str(app.btn_cloud_pull.cget("state")), "normal")
+                self.assertEqual(str(app.btn_cloud_pull.cget("cursor")), "hand2")
+                self.assertEqual(str(app.btn_cloud_pull.cget("relief")), "flat")
+                self.assertEqual(str(app.btn_cloud_stop_upload.cget("state")), "disabled")
+                root.update_idletasks()
+        finally:
+            if app is not None:
+                app._closing = True
+                for job_attr in ("_ui_queue_job", "_dirty_check_job", "_cloud_poll_job", "_cloud_cancel_watchdog"):
+                    job = getattr(app, job_attr, None)
+                    if job is not None:
+                        try:
+                            root.after_cancel(job)
+                        except Exception:
+                            pass
+                try:
+                    app.monitor.stop_metrics_polling()
+                except Exception:
+                    pass
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

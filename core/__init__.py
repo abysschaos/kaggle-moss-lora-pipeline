@@ -65,6 +65,7 @@ from .presets import (
 )
 from .kaggle_bridge import (
     KAGGLE_ACCELERATORS,
+    OperationCancelledError,
     build_cloud_config_payload,
     build_kaggle_dataset_title,
     delete_hf_token,
@@ -203,6 +204,7 @@ __all__ = [
     "build_train_command",
     "request_graceful_pause",
     "force_kill_process_tree",
+    "OperationCancelledError",
     "rescue_latest_weights",
     "find_kaggle_cli",
     "install_kaggle_cli",

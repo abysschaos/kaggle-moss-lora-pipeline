@@ -638,10 +638,10 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     app.btn_cloud_upload_ds.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
     app.cloud_action_buttons.append(app.btn_cloud_upload_ds)
 
-    for text, bg, fg, cmd in (
+    for idx_step, (text, bg, fg, cmd) in enumerate((
         ("2️⃣ 仅推送参数开炼", c["input_bg"], c["accent_yellow"], app.cloud_push_kernel_only),
         ("3️⃣ 一键拉回成品权重", c["accent_purple"], "#11111b", app.cloud_pull_outputs),
-    ):
+    )):
         btn = FlatButton(
             step_row,
             text=text,
@@ -654,10 +654,12 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
         )
         btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         app.cloud_action_buttons.append(btn)
+        if idx_step == 1:
+            app.btn_cloud_pull = btn
 
     app.btn_cloud_stop_upload = FlatButton(
         pipe_card,
-        text="🛑 一键停止当前上传 / 中止云端部署",
+        text="🛑 强制中止当前上传 / 拉回权重 / 云端任务",
         bg="#5c202a",
         fg=c["accent_red"],
         hover_bg="#7a2936",
@@ -670,7 +672,8 @@ def build_cloud_tab(parent, app) -> ScrollableFrame:
     app.btn_cloud_stop_upload.pack(fill=tk.X, pady=(0, 5))
     HoverTooltip(
         app.btn_cloud_stop_upload,
-        "立即强杀正在运行的 curl.exe / kaggle.exe 图集上传进程，并阻止继续顺延下一镜像或推送训练任务。",
+        "立即强杀正在运行的 curl.exe / kaggle.exe / Hugging Face 图集上传、权重拉回下载或内核推送进程树，\n"
+        "阻止继续顺延下一镜像/回退下载，清理未完成临时分片并恢复界面全部按钮。",
     )
 
     fallback_row = tk.Frame(pipe_card, bg=c["bg_dark"])

@@ -12,6 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.5] - 2026-12-06
+
+### Changed
+- **本机 Hugging Face 图集上传默认禁用 Xet 并改用分批 HTTPS 提交（[`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`tests/test_external_url_flow.py`](tests/test_external_url_flow.py)）**：
+  - 修复 `upload_dataset_to_hf_repo()` 在本机代理 / TUN 虚拟网卡环境下因强开 `hf_xet` + `HF_XET_HIGH_PERFORMANCE=1` 导致传输死锁（0 字节读写卡死）的问题：本机上传隔离进程与进程内回退路径默认注入 `HF_HUB_DISABLE_XET=1` 并移除 `HF_XET_HIGH_PERFORMANCE`（设置 `MOSS_HF_UPLOAD_USE_XET=1` 可按需恢复）；
+  - 隔离上传子进程升级为按每批 25 组图文对（约 50 个文件）调用 `CommitOperationAdd` + `api.create_commit` 增量分批提交并实时输出批次进度，大幅提升大体积图集跨代理上传稳定性；云端 [`train_moss.py`](train_moss.py) 机房直连拉取底模继续保留 `HF_XET_HIGH_PERFORMANCE=1` 满速通道。
+
+### Added
+- **全链路云端上传、内核推送与拉回权重可中断强杀支持（[`core/kaggle_bridge.py`](core/kaggle_bridge.py) / [`core/__init__.py`](core/__init__.py) / [`ui/app.py`](ui/app.py) / [`ui/tab_cloud.py`](ui/tab_cloud.py) / [`tests/test_external_url_flow.py`](tests/test_external_url_flow.py)）**：
+  - 新增并导出 `OperationCancelledError`，在 `_run_curl_upload_with_progress`、`_stream_subprocess`、`_copy_image_txt_pairs`、`_populate_dataset_stage_dir`、`stage_dataset_bundle`、`upload_kaggle_dataset`、`stage_external_dataset_zip`、`upload_external_dataset`、`upload_dataset_to_hf_repo`、`upload_dataset_to_cloudflare_r2`、`_push_kaggle_kernel_via_curl`、`push_kaggle_kernel` 与 `pull_and_extract_kaggle_outputs` 全链路接入 `cancel_event` / `on_proc`；
+  - 新增流式子进程心跳提示（每 10s 输出已耗时），`pull_and_extract_kaggle_outputs` 中止时自动跳过后续回退源并清理未完成临时分片；Tab 4 停止按钮升级为【🛑 强制中止当前上传 / 拉回权重 / 云端任务】，UI 侧新增 `_recover_stuck_cloud_cancel` 防止卡死阻塞后续操作。
+
+### Fixed
+- **修复进程树强杀超时卡顿与扁平按钮状态回弹问题（[`core/trainer_runner.py`](core/trainer_runner.py) / [`ui/widgets.py`](ui/widgets.py)）**：
+  - 为 `force_kill_process_tree()` 的 `taskkill` 调用增加 `timeout=6` 异常兜底，避免个别挂起句柄阻塞 GUI 主线程；
+  - 修复 `FlatButton` 在 `state="disabled"` 切换与鼠标释放（`<ButtonRelease-1>`）后悬停高亮色未正确回弹至底色的视觉残留问题。
+
 ## [1.10.4] - 2026-12-05
 
 ### Added
@@ -453,7 +470,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.4...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.5...HEAD
+[1.10.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.4...v1.10.5
 [1.10.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...v1.10.4
 [1.10.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...v1.10.3
 [1.10.2]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.1...v1.10.2

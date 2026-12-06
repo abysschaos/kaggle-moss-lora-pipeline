@@ -24,7 +24,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.4"
+    return "1.10.5"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:

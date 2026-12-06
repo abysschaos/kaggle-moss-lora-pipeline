@@ -80,7 +80,7 @@ flowchart LR
 ### 方式一：Windows 本地极速上手（3 步零黑框启动）
 
 #### 1. 获取项目代码与发行工具
-- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.4)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.4_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
+- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.5)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.5_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
 
 #### 2. 环境就绪与原生启动器构建
 - **若本机已安装 ComfyUI / 秋叶 / StabilityMatrix / Conda 整合包**：启动器与控制台会自动全盘扫描并将缺失训练包隔离装入 `runtime/overlay_site`（零污染不破坏他人原有整合包）。
@@ -241,7 +241,7 @@ python train_local.py `
 
 ```text
 kaggle_moss_lora_pipeline/
-├── VERSION                                    # 单一版本信源 (1.10.4)
+├── VERSION                                    # 单一版本信源 (1.10.5)
 ├── LICENSE                                    # Apache License 2.0 开源协议
 ├── CHANGELOG.md                               # Keep a Changelog 1.1.0 演进记录
 ├── README.md                                  # 项目主文档与全双轨操作指南
@@ -340,9 +340,12 @@ kaggle_moss_lora_pipeline/
 
 ## 更新计划 (Roadmap)
 
-以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.4`）：
+以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.5`）：
 
-### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.4`)
+### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.5`)
+- **✅ 已在 `v1.10.5` 交付 — 本机 HF 禁 Xet 分批 HTTPS 上传、全链路云端可强杀取消与按钮回弹修复**：
+  - [`core/kaggle_bridge.py`](core/kaggle_bridge.py) 本机 `upload_dataset_to_hf_repo` 默认注入 `HF_HUB_DISABLE_XET=1`（按 `MOSS_HF_UPLOAD_USE_XET=1` 保留可选回退），并按每批 25 组图文对调用 `CommitOperationAdd` + `create_commit` 分批提交，彻底解决代理/TUN 环境下 `hf_xet` 空挂死锁，同时保持云端 [`train_moss.py`](train_moss.py) 拉取底模的 `HF_XET_HIGH_PERFORMANCE=1` 满速通道；
+  - 打通全链路云端操作强杀取消（[`OperationCancelledError`](core/__init__.py) / `cancel_event` / `on_proc` / [`force_kill_process_tree`](core/trainer_runner.py) 6s 超时保护），覆盖 ZIP 打包、外部镜像/HF/R2/Kaggle 上传、内核推送与成品权重拉回（自动清理未完成临时分片并支持界面卡死恢复 [`_recover_stuck_cloud_cancel`](ui/app.py)），同步修复 [`FlatButton`](ui/widgets.py) 禁用/释放后悬停背景不回弹的问题。
 - **✅ 已在 `v1.10.4` 交付 — 方案二 `SlideTimestep` 引擎级滑窗时间步补丁与双轨/GUI 完整打通**：
   - 双轨 `apply_compatibility_patches` 新增幂等补丁向底层 `KohakuMossTrainer` 原生注册 `TIMESTEPS["slide"]`（`SlideTimestep`），支持按训练进度连续平滑滑动重心（`--timestep_mu -> --timestep_mu_end`）及可选硬截断移动窗口（`--timestep_slide_window`）；同步更新 Tab 1 高阶动态控件、任务档案、`train_moss.py --dry_config_check` 与 `.ipynb` 模板。
 - **✅ 已在 `v1.10.3` 交付 — 云端冷热存储分离防 20GB 爆盘、按需无损断点留存、精准轻量拉回与双轨 EMA 归档修复**：

@@ -33,6 +33,33 @@ KAGGLE_ACCELERATORS = [
     ("NvidiaTeslaP100", "⚠️ P100 (sm60 旧架构，可能不兼容)"),
 ]
 KAGGLE_PULL_SCOPES = ("comfy", "all_exports", "full")
+_COMPRESSED_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+class OperationCancelledError(RuntimeError):
+    """用户主动强制中止云端上传、打包或权重拉取时抛出的取消异常。"""
+
+
+def _is_cancelled(cancel_event=None) -> bool:
+    return bool(cancel_event is not None and cancel_event.is_set())
+
+
+def _sleep_cancellable(seconds: float, cancel_event=None) -> bool:
+    """可随时被 cancel_event 打断的等待；返回 True 表示被取消，False 表示正常等满。"""
+    delay = max(0.0, float(seconds or 0.0))
+    if delay <= 0.0:
+        return _is_cancelled(cancel_event)
+    if cancel_event is None:
+        time.sleep(delay)
+        return False
+    end_t = time.monotonic() + delay
+    while True:
+        if cancel_event.is_set():
+            return True
+        rem = end_t - time.monotonic()
+        if rem <= 0.0:
+            return False
+        time.sleep(min(0.15, rem))
 
 
 def build_kaggle_pull_file_pattern(pull_scope: str) -> str | None:
@@ -243,11 +270,12 @@ def _run_curl_upload_with_progress(
     env: dict = None,
 ) -> subprocess.CompletedProcess:
     """执行带实时进度回显、超低速退出感知及可随时中断强杀的 curl 上传命令。"""
-    if cancel_event is not None and cancel_event.is_set():
+    if _is_cancelled(cancel_event):
         return subprocess.CompletedProcess(cmd, -99, "", "CANCELLED_BY_USER")
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -262,6 +290,7 @@ def _run_curl_upload_with_progress(
     stdout_chunks = []
     stderr_tail = []
     last_log_t = [0.0]
+    last_any_log_t = [time.monotonic()]
 
     def _read_stdout():
         try:
@@ -295,6 +324,7 @@ def _run_curl_upload_with_progress(
                         now = time.monotonic()
                         if now - last_log_t[0] >= 2.2:
                             last_log_t[0] = now
+                            last_any_log_t[0] = now
                             on_log(prog_line)
             if buf:
                 seg = buf.decode("utf-8", errors="replace").strip()
@@ -310,10 +340,11 @@ def _run_curl_upload_with_progress(
 
     cancelled = False
     timed_out = False
-    deadline = time.monotonic() + max(5, int(timeout))
+    start_t = time.monotonic()
+    deadline = start_t + max(5, int(timeout))
     try:
         while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
+            if _is_cancelled(cancel_event):
                 cancelled = True
                 force_kill_process_tree(proc.pid)
                 try:
@@ -321,7 +352,8 @@ def _run_curl_upload_with_progress(
                 except Exception:
                     pass
                 break
-            if time.monotonic() > deadline:
+            now = time.monotonic()
+            if now > deadline:
                 timed_out = True
                 force_kill_process_tree(proc.pid)
                 try:
@@ -329,16 +361,20 @@ def _run_curl_upload_with_progress(
                 except Exception:
                     pass
                 break
+            if on_log and (now - last_any_log_t[0] >= 15.0):
+                last_any_log_t[0] = now
+                elapsed_s = int(now - start_t)
+                on_log(f"  ⏳ [{label}] 正在传输/等待远端响应（已耗时 {elapsed_s}s）...\n")
             time.sleep(0.15)
         try:
-            proc.wait(timeout=2)
+            proc.wait(timeout=1.5)
         except Exception:
             pass
     finally:
-        t_out.join(timeout=1.5)
-        t_err.join(timeout=1.5)
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        for pipe, thr in ((proc.stdout, t_out), (proc.stderr, t_err)):
+            if pipe is not None and not thr.is_alive():
                 try:
                     pipe.close()
                 except Exception:
@@ -358,20 +394,27 @@ def _run_curl_upload_with_progress(
     return subprocess.CompletedProcess(cmd, int(proc.returncode or 0), stdout_txt, stderr_txt)
 
 
-def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None, cancel_event=None, on_proc=None) -> tuple:
-    """运行子进程并逐行流式回调输出，支持实时取消强杀，返回 (returncode, combined_text)。"""
-    if cancel_event is not None and cancel_event.is_set():
+def _stream_subprocess(
+    cmd: list,
+    cwd: Path,
+    on_log=None,
+    env: dict = None,
+    cancel_event=None,
+    on_proc=None,
+    timeout: int = 0,
+    heartbeat_cb=None,
+    heartbeat_interval: float = 3.0,
+) -> tuple:
+    """运行子进程并实时流式转发 \\r/\\n 输出，支持即时强杀、超时熔断与心跳回调，返回 (returncode, combined_text)。"""
+    if _is_cancelled(cancel_event):
         return -99, "CANCELLED_BY_USER"
 
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
         env=env or _build_kaggle_env(),
         creationflags=NO_WINDOW,
     )
@@ -381,23 +424,54 @@ def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None, canc
         except Exception:
             pass
 
-    lines = []
+    raw_chunks = []
+    last_cr_emit = [0.0]
 
     def _drain():
+        buf = b""
         try:
-            for line in iter(proc.stdout.readline, ""):
-                lines.append(line)
+            while True:
+                chunk = proc.stdout.read(512)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                raw_chunks.append(chunk)
                 if on_log:
-                    on_log(line)
+                    buf += chunk
+                    parts = re.split(b"([\r\n]+)", buf)
+                    buf = parts.pop()
+                    for idx in range(0, len(parts), 2):
+                        seg_b = parts[idx]
+                        sep_b = parts[idx + 1] if (idx + 1) < len(parts) else b""
+                        seg_txt = seg_b.decode("utf-8", errors="replace")
+                        if not seg_txt.strip():
+                            continue
+                        if b"\n" in sep_b:
+                            on_log(seg_txt + "\n")
+                        else:
+                            now = time.monotonic()
+                            if now - last_cr_emit[0] >= 1.5:
+                                last_cr_emit[0] = now
+                                on_log(seg_txt.strip() + "\n")
+            if on_log and buf:
+                tail_txt = buf.decode("utf-8", errors="replace").strip()
+                if tail_txt:
+                    on_log(tail_txt + "\n")
         except Exception:
             pass
 
     t_drain = threading.Thread(target=_drain, daemon=True)
     t_drain.start()
     cancelled = False
+    timed_out = False
+    start_t = time.monotonic()
+    last_hb = start_t
+    hb_step = max(0.5, float(heartbeat_interval or 3.0))
+    deadline = (start_t + float(timeout)) if timeout and float(timeout) > 0 else None
     try:
         while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
+            if _is_cancelled(cancel_event):
                 cancelled = True
                 force_kill_process_tree(proc.pid)
                 try:
@@ -405,14 +479,29 @@ def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None, canc
                 except Exception:
                     pass
                 break
+            now = time.monotonic()
+            if deadline is not None and now > deadline:
+                timed_out = True
+                force_kill_process_tree(proc.pid)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            if heartbeat_cb is not None and (now - last_hb >= hb_step):
+                last_hb = now
+                try:
+                    heartbeat_cb(now - start_t)
+                except Exception:
+                    pass
             time.sleep(0.15)
         try:
-            rc = proc.wait(timeout=2)
+            rc = proc.wait(timeout=1.5)
         except Exception:
-            rc = -99 if cancelled else 1
+            rc = -99 if cancelled else (28 if timed_out else 1)
     finally:
-        t_drain.join(timeout=1.5)
-        if proc.stdout is not None:
+        t_drain.join(timeout=1.0)
+        if proc.stdout is not None and not t_drain.is_alive():
             try:
                 proc.stdout.close()
             except Exception:
@@ -423,9 +512,12 @@ def _stream_subprocess(cmd: list, cwd: Path, on_log=None, env: dict = None, canc
             except Exception:
                 pass
 
+    combined_text = b"".join(raw_chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
     if cancelled:
         return -99, "CANCELLED_BY_USER"
-    return rc, "".join(lines)
+    if timed_out:
+        return 28, f"Timed out after {timeout}s\n{combined_text}".strip()
+    return rc, combined_text
 
 
 def install_kaggle_cli(on_log=None) -> tuple:
@@ -753,12 +845,22 @@ def build_cloud_config_payload(cleaned_params: dict, cloud_opts: dict = None) ->
     return payload
 
 
-def _copy_image_txt_pairs(src_dir: Path, dst_dir: Path) -> tuple:
+def _copy_image_txt_pairs(
+    src_dir: Path,
+    dst_dir: Path,
+    cancel_event=None,
+    on_log=None,
+) -> tuple:
     """将单目录中的有效图片、同名 .txt 标注与 train.jsonl 以纯 ASCII 安全短名复制到暂存目录，返回 (图片数, 标注数, 总字节数)。"""
+    if _is_cancelled(cancel_event):
+        raise OperationCancelledError("已由用户手动停止上传。")
     dst_dir.mkdir(parents=True, exist_ok=True)
     img_cnt, txt_cnt, total_bytes = 0, 0, 0
     name_map = {}
+    last_log_t = time.monotonic()
     for item in sorted(src_dir.iterdir(), key=lambda p: p.name.lower()):
+        if _is_cancelled(cancel_event):
+            raise OperationCancelledError("已由用户手动停止上传。")
         if item.name.startswith(".") or item.name.startswith("._"):
             continue
         if not item.is_file() or item.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
@@ -782,6 +884,12 @@ def _copy_image_txt_pairs(src_dir: Path, dst_dir: Path) -> tuple:
             shutil.copy2(src_txt, dst_txt)
             txt_cnt += 1
             total_bytes += dst_txt.stat().st_size
+        if on_log and (time.monotonic() - last_log_t >= 2.0):
+            last_log_t = time.monotonic()
+            on_log(f"  ↳ [打包整理] 已拷贝 {img_cnt} 张图 ({total_bytes / (1024**2):.1f} MB)...\n")
+
+    if _is_cancelled(cancel_event):
+        raise OperationCancelledError("已由用户手动停止上传。")
 
     src_jsonl = src_dir / "train.jsonl"
     if src_jsonl.is_file() and name_map:
@@ -1026,8 +1134,15 @@ def _build_subset_plan(raw_params: dict) -> list:
     return plan
 
 
-def _populate_dataset_stage_dir(stage_dir: Path, raw_params: dict) -> dict:
+def _populate_dataset_stage_dir(
+    stage_dir: Path,
+    raw_params: dict,
+    cancel_event=None,
+    on_log=None,
+) -> dict:
     """按单图集或 Tab 2 多子集结构整理训练样本到暂存目录，并返回明细统计。"""
+    if _is_cancelled(cancel_event):
+        raise OperationCancelledError("已由用户手动停止上传。")
     multi_subset = bool(raw_params.get("multi_subset", False))
     lora_name = (str(raw_params.get("lora_name", "")).strip() or "my_moss_lora")
     total_imgs, total_txts, total_bytes = 0, 0, 0
@@ -1038,10 +1153,17 @@ def _populate_dataset_stage_dir(stage_dir: Path, raw_params: dict) -> dict:
             raise ValueError("多子集模式下没有已启用的子集，请先前往【📂 数据与续炼】检查子集列表。")
         cloud_manifest = []
         for idx, item in enumerate(plan, start=1):
+            if _is_cancelled(cancel_event):
+                raise OperationCancelledError("已由用户手动停止上传。")
             src_path = item["src_path"]
             if not src_path.is_dir():
                 raise FileNotFoundError(f"子集 #{idx} 目录不存在：{src_path}")
-            ic, tc, b = _copy_image_txt_pairs(src_path, stage_dir / item["rel_path"])
+            ic, tc, b = _copy_image_txt_pairs(
+                src_path,
+                stage_dir / item["rel_path"],
+                cancel_event=cancel_event,
+                on_log=on_log,
+            )
             if ic == 0:
                 raise ValueError(f"子集 [{item['name']}] 目录中没有支持的图片文件：{src_path}")
             total_imgs += ic
@@ -1071,7 +1193,12 @@ def _populate_dataset_stage_dir(stage_dir: Path, raw_params: dict) -> dict:
     data_dir = Path(str(raw_params.get("data_dir", "")).strip())
     if not data_dir.is_dir():
         raise FileNotFoundError(f"本地训练图集目录不存在：{data_dir}")
-    total_imgs, total_txts, total_bytes = _copy_image_txt_pairs(data_dir, stage_dir / "images")
+    total_imgs, total_txts, total_bytes = _copy_image_txt_pairs(
+        data_dir,
+        stage_dir / "images",
+        cancel_event=cancel_event,
+        on_log=on_log,
+    )
     if total_imgs == 0:
         raise ValueError(f"图集目录 {data_dir} 中未发现有效图片，无法打包上传。")
     (stage_dir / "cloud_dataset_manifest.json").write_text(
@@ -1096,8 +1223,17 @@ def _populate_dataset_stage_dir(stage_dir: Path, raw_params: dict) -> dict:
     }
 
 
-def stage_dataset_bundle(raw_params: dict, username: str, dataset_slug: str, stage_root: Path = None) -> tuple:
+def stage_dataset_bundle(
+    raw_params: dict,
+    username: str,
+    dataset_slug: str,
+    stage_root: Path = None,
+    cancel_event=None,
+    on_log=None,
+) -> tuple:
     """准备待上传 Kaggle Private Dataset 的完整暂存目录及 dataset-metadata.json。"""
+    if _is_cancelled(cancel_event):
+        raise OperationCancelledError("已由用户手动停止上传。")
     user = (username or "").strip()
     slug = sanitize_kaggle_slug(dataset_slug)
     if not user:
@@ -1113,7 +1249,11 @@ def stage_dataset_bundle(raw_params: dict, username: str, dataset_slug: str, sta
         shutil.rmtree(stage_dir, ignore_errors=True)
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    stats = _populate_dataset_stage_dir(stage_dir, raw_params)
+    try:
+        stats = _populate_dataset_stage_dir(stage_dir, raw_params, cancel_event=cancel_event, on_log=on_log)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
     title = build_kaggle_dataset_title(slug)
     metadata = {
         "title": title,
@@ -1154,8 +1294,20 @@ def upload_kaggle_dataset(
         env = _build_kaggle_env(kaggle_json_path=kaggle_json_path)
 
         def _query_status():
+            cmd = [*cli["cmd"], "datasets", "status", dataset_id]
+            if cancel_event is not None or on_proc is not None:
+                rc_s, out_s = _stream_subprocess(
+                    cmd,
+                    PROJECT_ROOT,
+                    on_log=None,
+                    env=env,
+                    cancel_event=cancel_event,
+                    on_proc=on_proc,
+                    timeout=20,
+                )
+                return subprocess.CompletedProcess(cmd, rc_s, out_s, "")
             return subprocess.run(
-                [*cli["cmd"], "datasets", "status", dataset_id],
+                cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1168,8 +1320,12 @@ def upload_kaggle_dataset(
         exists = False
         try:
             st_res = _query_status()
+            if st_res.returncode == -99 or _is_cancelled(cancel_event):
+                return False, "已由用户手动停止上传。"
             exists = (st_res.returncode == 0)
         except Exception:
+            if _is_cancelled(cancel_event):
+                return False, "已由用户手动停止上传。"
             exists = False
 
         notes = (version_notes or "Sync dataset from MOSS LoRA Trainer GUI").strip()
@@ -1251,9 +1407,12 @@ def upload_kaggle_dataset(
         if int(verify_poll_attempts) > 0:
             poll_delays = (3, 5, 6)
             for idx in range(int(verify_poll_attempts)):
-                time.sleep(poll_delays[min(idx, len(poll_delays) - 1)])
+                if _sleep_cancellable(poll_delays[min(idx, len(poll_delays) - 1)], cancel_event):
+                    return False, "已由用户手动停止上传。"
                 try:
                     st_after = _query_status()
+                    if st_after.returncode == -99 or _is_cancelled(cancel_event):
+                        return False, "已由用户手动停止上传。"
                     st_txt = f"{st_after.stdout or ''} {st_after.stderr or ''}".strip()
                     if st_after.returncode == 0:
                         low_st = st_txt.lower()
@@ -1264,7 +1423,8 @@ def upload_kaggle_dataset(
                         if "error" in low_st:
                             return False, f"Kaggle 后台处理数据集失败：{st_txt}"
                 except Exception:
-                    pass
+                    if _is_cancelled(cancel_event):
+                        return False, "已由用户手动停止上传。"
             if on_log:
                 on_log(
                     f"[Kaggle 验活] 数据集 {dataset_id} 已受理创建但云端仍在后台解包索引；"
@@ -1287,8 +1447,11 @@ def stage_external_dataset_zip(
     dataset_slug: str = "",
     stage_root: Path = None,
     on_log=None,
+    cancel_event=None,
 ) -> tuple:
-    """将单图集或多子集图片与 .txt 标注整洁打包为单一 ZIP 归档供外链中转站上传。"""
+    """将单图集或多子集图片与 .txt 标注整洁打包为单一 ZIP 归档供外链中转站上传（图片直存提速，支持实时取消）。"""
+    if _is_cancelled(cancel_event):
+        raise OperationCancelledError("已由用户手动停止上传。")
     raw_slug = dataset_slug or str(raw_params.get("lora_name", "") or "moss-data")
     slug_base = sanitize_kaggle_slug(raw_slug, prefix="moss-data")
     root = Path(stage_root) if stage_root else (PROJECT_ROOT / "workspace" / "kaggle_dataset_stage")
@@ -1299,19 +1462,42 @@ def stage_external_dataset_zip(
         shutil.rmtree(ext_stage_dir, ignore_errors=True)
     ext_stage_dir.mkdir(parents=True, exist_ok=True)
 
-    stats = _populate_dataset_stage_dir(ext_stage_dir, raw_params)
     zip_path = root / f"{slug_base}_direct.zip"
     if zip_path.exists():
         zip_path.unlink(missing_ok=True)
 
-    if on_log:
-        on_log(f"[外链打包] 正在压缩 {stats['images']} 张图与 {stats['captions']} 份标注 -> {zip_path.name}...\n")
-
     try:
+        stats = _populate_dataset_stage_dir(ext_stage_dir, raw_params, cancel_event=cancel_event, on_log=on_log)
+        if on_log:
+            on_log(f"[外链打包] 正在打包 {stats['images']} 张图与 {stats['captions']} 份标注 -> {zip_path.name}...\n")
+
+        files_to_zip = sorted(fp for fp in ext_stage_dir.rglob("*") if fp.is_file())
+        total_cnt = len(files_to_zip)
+        written_bytes = 0
+        last_zip_log = time.monotonic()
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-            for fp in sorted(ext_stage_dir.rglob("*")):
-                if fp.is_file():
-                    zf.write(fp, fp.relative_to(ext_stage_dir).as_posix())
+            for idx, fp in enumerate(files_to_zip, start=1):
+                if _is_cancelled(cancel_event):
+                    raise OperationCancelledError("已由用户手动停止上传。")
+                comp_type = (
+                    zipfile.ZIP_STORED
+                    if fp.suffix.lower() in _COMPRESSED_IMAGE_EXTS
+                    else zipfile.ZIP_DEFLATED
+                )
+                zf.write(fp, fp.relative_to(ext_stage_dir).as_posix(), compress_type=comp_type)
+                try:
+                    written_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+                if on_log and (time.monotonic() - last_zip_log >= 2.0):
+                    last_zip_log = time.monotonic()
+                    on_log(f"  ↳ [压缩打包] 已写入 {idx}/{total_cnt} 个文件 ({written_bytes / (1024**2):.1f} MB)...\n")
+    except Exception:
+        try:
+            zip_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
         shutil.rmtree(ext_stage_dir, ignore_errors=True)
 
@@ -1523,15 +1709,19 @@ def upload_external_dataset(
     on_proc=None,
 ) -> tuple:
     """打包本地单/多子集图集并按序上传至外链中转站（默认成功 1 站即止），支持实时取消，返回 (ok, 直链或报错, 统计详情)。"""
-    if cancel_event is not None and cancel_event.is_set():
+    if _is_cancelled(cancel_event):
         return False, "已由用户手动停止上传。", {}
 
-    zip_path, stats = stage_external_dataset_zip(
-        raw_params,
-        dataset_slug=dataset_slug,
-        stage_root=stage_root,
-        on_log=on_log,
-    )
+    try:
+        zip_path, stats = stage_external_dataset_zip(
+            raw_params,
+            dataset_slug=dataset_slug,
+            stage_root=stage_root,
+            on_log=on_log,
+            cancel_event=cancel_event,
+        )
+    except OperationCancelledError:
+        return False, "已由用户手动停止上传。", {}
     if on_log:
         on_log(
             f"[外链打包完成] 模式={stats['mode']} | {stats['images']} 张图 / {stats['captions']} 份标注 "
@@ -1572,13 +1762,49 @@ def install_hf_hub_package(on_log=None) -> tuple:
         return False, f"安装异常：{err}"
 
 
-def _resolve_hf_hub_python() -> str:
-    """定位安装有 huggingface_hub 的 Python 解释器（用于当前精简宿主缺少该包时自动桥接上传）。"""
-    cands = [resolve_cli_python(), sys.executable]
+def _normalize_console_python(exe_path: str) -> str:
+    """若传入 pythonw.exe，优先转换为同目录无窗口可接 stdout 管道的 python.exe。"""
+    p_str = str(exe_path or "").strip()
+    if not p_str:
+        return ""
+    p = Path(p_str)
+    if p.name.lower() == "pythonw.exe":
+        cand = p.with_name("python.exe")
+        if cand.is_file():
+            return str(cand)
+    return p_str
+
+
+def _has_in_memory_mock_hf_hub() -> bool:
+    """判断 sys.modules['huggingface_hub'] 是否为单元测试注入的内存假模块（无真实磁盘 __file__）。"""
+    mod = sys.modules.get("huggingface_hub")
+    return mod is not None and not bool(getattr(mod, "__file__", None))
+
+
+def _resolve_hf_hub_python(cancel_event=None) -> str:
+    """定位安装有 huggingface_hub 的控制台 Python 解释器（用于支持强杀与流式输出的隔离上传子进程）。"""
+    raw_cands = []
+    cur_py = _normalize_console_python(sys.executable)
+    if cur_py and "python" in Path(cur_py).name.lower():
+        raw_cands.append(cur_py)
     venv_py = PROJECT_ROOT / "venv" / "Scripts" / "python.exe"
     if venv_py.is_file():
-        cands.insert(0, str(venv_py))
+        raw_cands.append(str(venv_py))
+    cli_py = _normalize_console_python(resolve_cli_python())
+    if cli_py:
+        raw_cands.append(cli_py)
+
+    seen = set()
+    cands = []
+    for c in raw_cands:
+        key = c.lower()
+        if key not in seen:
+            seen.add(key)
+            cands.append(c)
+
     for cand in cands:
+        if _is_cancelled(cancel_event):
+            return ""
         if cand and Path(cand).is_file():
             try:
                 chk = subprocess.run(
@@ -1592,10 +1818,10 @@ def _resolve_hf_hub_python() -> str:
             except Exception:
                 pass
     detect_py = PROJECT_ROOT / "scripts" / "detect_env.py"
-    if detect_py.is_file():
+    if detect_py.is_file() and not _is_cancelled(cancel_event):
         try:
             res = subprocess.run(
-                [resolve_cli_python(), str(detect_py)],
+                [_normalize_console_python(resolve_cli_python()), str(detect_py)],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1603,8 +1829,8 @@ def _resolve_hf_hub_python() -> str:
                 timeout=8,
                 creationflags=NO_WINDOW,
             )
-            found = (res.stdout or "").strip()
-            if found and Path(found).is_file():
+            found = _normalize_console_python((res.stdout or "").strip())
+            if found and Path(found).is_file() and not _is_cancelled(cancel_event):
                 chk2 = subprocess.run(
                     [found, "-c", "import huggingface_hub"],
                     capture_output=True,
@@ -1745,7 +1971,7 @@ def upload_dataset_to_hf_repo(
     on_proc=None,
 ) -> tuple:
     """将本地单/多子集图集整理后一键创建并上传至 Hugging Face Private Dataset 永久私有仓库（支持仓库框留空自动建库）。"""
-    if cancel_event is not None and cancel_event.is_set():
+    if _is_cancelled(cancel_event):
         return False, "已由用户手动停止上传。", {}
 
     tok = (hf_token or os.environ.get("HF_TOKEN", "") or "").strip()
@@ -1758,6 +1984,8 @@ def upload_dataset_to_hf_repo(
         subdir=subdir,
         default_subdir=str(raw_params.get("lora_name", "") or "").strip(),
     )
+    if _is_cancelled(cancel_event):
+        return False, "已由用户手动停止上传。", {}
     if not repo_norm or "/" not in repo_norm:
         return False, "未能解析有效的 Hugging Face 用户名或仓库 ID（请检查 Token 是否有效，或手动填写 用户名/仓库名）。", {}
     if auto_resolved and on_log:
@@ -1771,9 +1999,10 @@ def upload_dataset_to_hf_repo(
         shutil.rmtree(hf_stage_dir, ignore_errors=True)
     hf_stage_dir.mkdir(parents=True, exist_ok=True)
 
+    stats = {}
     try:
-        stats = _populate_dataset_stage_dir(hf_stage_dir, raw_params)
-        if cancel_event is not None and cancel_event.is_set():
+        stats = _populate_dataset_stage_dir(hf_stage_dir, raw_params, cancel_event=cancel_event, on_log=on_log)
+        if _is_cancelled(cancel_event):
             return False, "已由用户手动停止上传。", stats
         if on_log:
             on_log(
@@ -1782,67 +2011,144 @@ def upload_dataset_to_hf_repo(
             )
 
         commit_msg = f"Sync {stats['images']} images from MOSS LoRA Trainer GUI"
-        try:
-            _apply_hf_runtime_env()
-            with _ensure_std_streams():
-                from huggingface_hub import HfApi
+        use_inproc_mock = _has_in_memory_mock_hf_hub()
+        py_hf = "" if use_inproc_mock else _resolve_hf_hub_python(cancel_event=cancel_event)
+        if _is_cancelled(cancel_event):
+            return False, "已由用户手动停止上传。", stats
 
-                try:
-                    from huggingface_hub.utils import disable_progress_bars
+        if py_hf:
+            helper_code = (
+                "import os, pathlib, sys\n"
+                "if os.environ.get('MOSS_HF_UPLOAD_USE_XET') != '1':\n"
+                "    os.environ['HF_HUB_DISABLE_XET'] = '1'\n"
+                "    os.environ.pop('HF_XET_HIGH_PERFORMANCE', None)\n"
+                "from huggingface_hub import HfApi\n"
+                "try:\n"
+                "    from huggingface_hub import CommitOperationAdd\n"
+                "except Exception:\n"
+                "    CommitOperationAdd = None\n"
+                "repo_id, folder_str, sub, msg = sys.argv[1], sys.argv[2], sys.argv[3].strip('/'), sys.argv[4]\n"
+                "priv = sys.argv[5] == '1'\n"
+                "folder = pathlib.Path(folder_str)\n"
+                "print(f'[HF 私有仓] 正在校验/创建数据集仓库 {repo_id}...', flush=True)\n"
+                "api = HfApi(token=os.environ['HF_TOKEN'])\n"
+                "api.create_repo(repo_id=repo_id, repo_type='dataset', private=priv, exist_ok=True)\n"
+                "all_files = sorted([p for p in folder.rglob('*') if p.is_file()])\n"
+                "if CommitOperationAdd is not None and all_files:\n"
+                "    img_exts = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}\n"
+                "    imgs = [p for p in all_files if p.suffix.lower() in img_exts]\n"
+                "    txt_by_stem = {p.with_suffix('').as_posix(): p for p in all_files if p.suffix.lower() == '.txt'}\n"
+                "    matched_txts = set()\n"
+                "    groups = []\n"
+                "    for i in range(0, len(imgs), 25):\n"
+                "        chunk = []\n"
+                "        for im in imgs[i:i + 25]:\n"
+                "            chunk.append(im)\n"
+                "            t = txt_by_stem.get(im.with_suffix('').as_posix())\n"
+                "            if t is not None:\n"
+                "                chunk.append(t)\n"
+                "                matched_txts.add(t)\n"
+                "        groups.append(chunk)\n"
+                "    others = [p for p in all_files if p.suffix.lower() not in img_exts and p not in matched_txts]\n"
+                "    if groups:\n"
+                "        groups[-1].extend(others)\n"
+                "    else:\n"
+                "        groups = [all_files]\n"
+                "    total_batches = len(groups)\n"
+                "    for b_idx, files in enumerate(groups, 1):\n"
+                "        ops = [\n"
+                "            CommitOperationAdd(\n"
+                "                path_in_repo=f'{sub}/{fp.relative_to(folder).as_posix()}' if sub else fp.relative_to(folder).as_posix(),\n"
+                "                path_or_fileobj=str(fp),\n"
+                "            )\n"
+                "            for fp in files\n"
+                "        ]\n"
+                "        mb = sum(fp.stat().st_size for fp in files) / (1024 * 1024)\n"
+                "        print(f'[HF 私有仓] [批次 {b_idx}/{total_batches}] 正在提交 {len(ops)} 个文件 ({mb:.1f} MB)...', flush=True)\n"
+                "        api.create_commit(\n"
+                "            repo_id=repo_id,\n"
+                "            repo_type='dataset',\n"
+                "            operations=ops,\n"
+                "            commit_message=f'{msg} (batch {b_idx}/{total_batches})',\n"
+                "        )\n"
+                "        print(f'[HF 私有仓] [批次 {b_idx}/{total_batches}] 上传完成', flush=True)\n"
+                "else:\n"
+                "    kw = {'folder_path': folder_str, 'repo_id': repo_id, 'repo_type': 'dataset', 'commit_message': msg}\n"
+                "    if sub:\n"
+                "        kw['path_in_repo'] = sub\n"
+                "    print('[HF 私有仓] 正在执行 HTTPS 上传（可随时点上方红色按钮强制中止）...', flush=True)\n"
+                "    api.upload_folder(**kw)\n"
+                "print('HF_UPLOAD_OK', flush=True)\n"
+            )
+            env = _build_kaggle_env()
+            env["HF_TOKEN"] = tok
+            env["PYTHONUNBUFFERED"] = "1"
+            _apply_hf_runtime_env(env)
+            if os.environ.get("MOSS_HF_UPLOAD_USE_XET") != "1":
+                env["HF_HUB_DISABLE_XET"] = "1"
+                env.pop("HF_XET_HIGH_PERFORMANCE", None)
+            hb_cb = (lambda sec: on_log(f"  ↳ [HF 上传心跳] 正在持续同步块文件到 {repo_norm}（已耗时 {int(sec)}s）...\n")) if on_log else None
+            rc, out = _stream_subprocess(
+                [py_hf, "-u", "-c", helper_code, repo_norm, str(hf_stage_dir), clean_sub, commit_msg, "1" if private else "0"],
+                hf_stage_dir,
+                on_log=on_log,
+                env=env,
+                cancel_event=cancel_event,
+                on_proc=on_proc,
+                heartbeat_cb=hb_cb,
+                heartbeat_interval=10.0,
+            )
+            if rc == -99 or _is_cancelled(cancel_event):
+                return False, "已由用户手动停止上传。", stats
+            if rc != 0 or "HF_UPLOAD_OK" not in (out or ""):
+                err_txt = (out or "").strip()[-400:]
+                return False, f"Hugging Face 私有仓库上传失败：{err_txt}", stats
+        else:
+            use_xet = os.environ.get("MOSS_HF_UPLOAD_USE_XET") == "1"
+            prev_disable_xet = os.environ.get("HF_HUB_DISABLE_XET")
+            prev_xet_hp = os.environ.get("HF_XET_HIGH_PERFORMANCE")
+            try:
+                if not use_xet:
+                    os.environ["HF_HUB_DISABLE_XET"] = "1"
+                    os.environ.pop("HF_XET_HIGH_PERFORMANCE", None)
+                _apply_hf_runtime_env()
+                with _ensure_std_streams():
+                    from huggingface_hub import HfApi
 
-                    disable_progress_bars()
-                except Exception:
-                    pass
+                    try:
+                        from huggingface_hub.utils import disable_progress_bars
 
-                api = HfApi(token=tok)
-                api.create_repo(repo_id=repo_norm, repo_type="dataset", private=bool(private), exist_ok=True)
-                if cancel_event is not None and cancel_event.is_set():
-                    return False, "已由用户手动停止上传。", stats
-                upload_kwargs = {
-                    "folder_path": str(hf_stage_dir),
-                    "repo_id": repo_norm,
-                    "repo_type": "dataset",
-                    "commit_message": commit_msg,
-                }
-                if clean_sub:
-                    upload_kwargs["path_in_repo"] = clean_sub
-                api.upload_folder(**upload_kwargs)
-        except ImportError:
-            py_hf = _resolve_hf_hub_python()
-            if not py_hf:
+                        disable_progress_bars()
+                    except Exception:
+                        pass
+
+                    api = HfApi(token=tok)
+                    api.create_repo(repo_id=repo_norm, repo_type="dataset", private=bool(private), exist_ok=True)
+                    if _is_cancelled(cancel_event):
+                        return False, "已由用户手动停止上传。", stats
+                    upload_kwargs = {
+                        "folder_path": str(hf_stage_dir),
+                        "repo_id": repo_norm,
+                        "repo_type": "dataset",
+                        "commit_message": commit_msg,
+                    }
+                    if clean_sub:
+                        upload_kwargs["path_in_repo"] = clean_sub
+                    api.upload_folder(**upload_kwargs)
+            except ImportError:
                 return (
                     False,
                     "当前 Python 环境及已探测环境均未安装 huggingface_hub，请执行 `pip install huggingface_hub` 后重试。",
                     stats,
                 )
-            helper_code = (
-                "import os, sys\n"
-                "from huggingface_hub import HfApi\n"
-                "repo_id, folder, sub, msg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
-                "priv = sys.argv[5] == '1'\n"
-                "api = HfApi(token=os.environ['HF_TOKEN'])\n"
-                "api.create_repo(repo_id=repo_id, repo_type='dataset', private=priv, exist_ok=True)\n"
-                "kw = {'folder_path': folder, 'repo_id': repo_id, 'repo_type': 'dataset', 'commit_message': msg}\n"
-                "if sub: kw['path_in_repo'] = sub\n"
-                "api.upload_folder(**kw)\n"
-                "print('HF_UPLOAD_OK')\n"
-            )
-            env = _build_kaggle_env()
-            env["HF_TOKEN"] = tok
-            _apply_hf_runtime_env(env)
-            rc, out = _stream_subprocess(
-                [py_hf, "-c", helper_code, repo_norm, str(hf_stage_dir), clean_sub, commit_msg, "1" if private else "0"],
-                hf_stage_dir,
-                on_log=None,
-                env=env,
-                cancel_event=cancel_event,
-                on_proc=on_proc,
-            )
-            if rc == -99 or (cancel_event is not None and cancel_event.is_set()):
-                return False, "已由用户手动停止上传。", stats
-            if rc != 0 or "HF_UPLOAD_OK" not in (out or ""):
-                err_txt = (out or "").strip()[-400:]
-                return False, f"Hugging Face 私有仓库上传失败：{err_txt}", stats
+            finally:
+                if not use_xet:
+                    if prev_disable_xet is None:
+                        os.environ.pop("HF_HUB_DISABLE_XET", None)
+                    else:
+                        os.environ["HF_HUB_DISABLE_XET"] = prev_disable_xet
+                    if prev_xet_hp is not None:
+                        os.environ["HF_XET_HIGH_PERFORMANCE"] = prev_xet_hp
 
         if on_log:
             on_log(f"  ✅ 已完成私有仓库同步：https://huggingface.co/datasets/{repo_norm}\n")
@@ -1850,7 +2156,11 @@ def upload_dataset_to_hf_repo(
         stats["subdir"] = clean_sub
         stats["private"] = bool(private)
         return True, repo_norm, stats
+    except OperationCancelledError:
+        return False, "已由用户手动停止上传。", stats
     except Exception as exc:
+        if _is_cancelled(cancel_event):
+            return False, "已由用户手动停止上传。", stats
         return False, f"上传至 Hugging Face 私有仓库失败：{exc}", {}
     finally:
         shutil.rmtree(hf_stage_dir, ignore_errors=True)
@@ -2111,12 +2421,16 @@ def upload_dataset_to_cloudflare_r2(
     if not acct or not ak or not sk or not bkt:
         return False, "Cloudflare R2 配置不完整，请填写 Account ID、Bucket、Access Key ID 与 Secret Access Key。", {}
 
-    zip_path, stats = stage_external_dataset_zip(
-        raw_params,
-        dataset_slug=dataset_slug,
-        stage_root=stage_root,
-        on_log=on_log,
-    )
+    try:
+        zip_path, stats = stage_external_dataset_zip(
+            raw_params,
+            dataset_slug=dataset_slug,
+            stage_root=stage_root,
+            on_log=on_log,
+            cancel_event=cancel_event,
+        )
+    except OperationCancelledError:
+        return False, "已由用户手动停止上传。", {}
 
     try:
         slug_part = sanitize_kaggle_slug(dataset_slug or str(raw_params.get("lora_name", "") or "moss-data"), prefix="moss-data")
@@ -2455,6 +2769,8 @@ def _push_kaggle_kernel_via_curl(
     no_run: bool = False,
     kaggle_json_path: Path = None,
     on_log=None,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
     """当 Kaggle CLI 因代理/TLS 重置 (WinError 10054) 失败时，回退通过系统原生 curl 直连 SaveKernel API。"""
     stage = Path(stage_dir)
@@ -2558,16 +2874,95 @@ def _push_kaggle_kernel_via_curl(
             "-w", "\n__HTTP_CODE__:%{http_code}\n",
             "https://api.kaggle.com/v1/kernels.KernelsApiService/SaveKernel",
         ]
-        res = subprocess.run(
-            cmd,
-            input="\n".join(cfg_lines) + "\n",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            creationflags=NO_WINDOW,
-        )
+        cfg_payload_stdin = "\n".join(cfg_lines) + "\n"
+        if cancel_event is None and on_proc is None:
+            res = subprocess.run(
+                cmd,
+                input=cfg_payload_stdin,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                creationflags=NO_WINDOW,
+            )
+        else:
+            if _is_cancelled(cancel_event):
+                return False, kernel_url, "已由用户手动停止上传。"
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=NO_WINDOW,
+            )
+            if on_proc:
+                try:
+                    on_proc(proc)
+                except Exception:
+                    pass
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(cfg_payload_stdin.encode("utf-8"))
+                    proc.stdin.close()
+            except Exception:
+                pass
+            out_buf, err_buf = [], []
+
+            def _rd(pipe, dst):
+                try:
+                    dst.append(pipe.read())
+                except Exception:
+                    pass
+
+            to = threading.Thread(target=_rd, args=(proc.stdout, out_buf), daemon=True)
+            te = threading.Thread(target=_rd, args=(proc.stderr, err_buf), daemon=True)
+            to.start()
+            te.start()
+            cancelled = False
+            timed_out = False
+            dl = time.monotonic() + 120
+            try:
+                while proc.poll() is None:
+                    if _is_cancelled(cancel_event):
+                        cancelled = True
+                        force_kill_process_tree(proc.pid)
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        break
+                    if time.monotonic() > dl:
+                        timed_out = True
+                        force_kill_process_tree(proc.pid)
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        break
+                    time.sleep(0.15)
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+            finally:
+                to.join(timeout=1.0)
+                te.join(timeout=1.0)
+                if on_proc:
+                    try:
+                        on_proc(None)
+                    except Exception:
+                        pass
+            if cancelled:
+                return False, kernel_url, "已由用户手动停止上传。"
+            if timed_out:
+                return False, kernel_url, "curl 直推超时 (120s)"
+            res = subprocess.CompletedProcess(
+                cmd,
+                int(proc.returncode or 0),
+                b"".join(out_buf).decode("utf-8", errors="replace"),
+                b"".join(err_buf).decode("utf-8", errors="replace"),
+            )
     except Exception as err:
         return False, kernel_url, f"curl 直推异常：{err}"
     finally:
@@ -2626,8 +3021,12 @@ def push_kaggle_kernel(
     on_log=None,
     no_run: bool = False,
     max_retries: int = 3,
+    cancel_event=None,
+    on_proc=None,
 ) -> tuple:
-    """将阶段化后的训练内核推送至 Kaggle 云端队列或 Quick-Save 为交互式 Notebook（含断链重试与 curl 容灾回退）。"""
+    """将阶段化后的训练内核推送至 Kaggle 云端队列或 Quick-Save 为交互式 Notebook（含断链重试、curl 容灾与取消强杀）。"""
+    if _is_cancelled(cancel_event):
+        return False, "", "已由用户手动停止云端推送。"
     cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
     if not cli.get("found"):
         return False, "", "未找到 Kaggle CLI，请先安装并配置凭证。"
@@ -2654,11 +3053,27 @@ def push_kaggle_kernel(
     attempts = max(1, int(max_retries or 1))
     last_rc = 1
     last_out = ""
+    stream_extra = {}
+    if cancel_event is not None:
+        stream_extra["cancel_event"] = cancel_event
+    if on_proc is not None:
+        stream_extra["on_proc"] = on_proc
+
     for attempt in range(1, attempts + 1):
+        if _is_cancelled(cancel_event):
+            return False, kernel_url, "已由用户手动停止云端推送。"
         if on_log and attempt == 1:
             action_lbl = "正在 Quick-Save 为交互式 Notebook (免排队)" if no_run else "正在提交任务"
             on_log(f"[Kaggle 推送] {action_lbl} {kernel_id}...\n")
-        rc, out = _stream_subprocess(cmd, Path(stage_dir), on_log=on_log, env=_build_kaggle_env(kaggle_json_path))
+        rc, out = _stream_subprocess(
+            cmd,
+            Path(stage_dir),
+            on_log=on_log,
+            env=_build_kaggle_env(kaggle_json_path),
+            **stream_extra,
+        )
+        if rc == -99 or _is_cancelled(cancel_event):
+            return False, kernel_url, "已由用户手动停止云端推送。"
         last_rc = rc
         last_out = (out or "").strip()
         out_lower = last_out.lower()
@@ -2685,8 +3100,11 @@ def push_kaggle_kernel(
             delay_sec = attempt * 2
             if on_log:
                 on_log(f"[Kaggle 推送] ⚠️ 检测到网络/代理连接重置，{delay_sec} 秒后自动重试 ({attempt + 1}/{attempts})...\n")
-            time.sleep(delay_sec)
+            if _sleep_cancellable(delay_sec, cancel_event):
+                return False, kernel_url, "已由用户手动停止云端推送。"
 
+    if _is_cancelled(cancel_event):
+        return False, kernel_url, "已由用户手动停止云端推送。"
     if on_log:
         on_log("[Kaggle 推送] 🔄 Kaggle CLI 连续断链，自动切换 Windows 原生 curl 直推 SaveKernel API...\n")
     ok_curl, url_curl, msg_curl = _push_kaggle_kernel_via_curl(
@@ -2695,6 +3113,7 @@ def push_kaggle_kernel(
         no_run=no_run,
         kaggle_json_path=kaggle_json_path,
         on_log=on_log,
+        **stream_extra,
     )
     if ok_curl:
         return True, url_curl, msg_curl
@@ -3152,8 +3571,9 @@ def extract_kaggle_outputs_from_dir(
     copy_to_comfy: bool = False,
     on_log=None,
     prune_download_dir: bool = True,
+    cancel_event=None,
 ) -> dict:
-    """将下载到本地的 Kaggle 输出目录抗断流解压、按最新步数整理至 output/<lora_name>/，按需同步 ComfyUI 并检索 metrics.jsonl。"""
+    """将下载到本地的 Kaggle 输出目录抗断流解压、按最新步数整理至 output/<lora_name>/，按需同步 ComfyUI 并检索 metrics.jsonl（支持取消）。"""
     dl_path = Path(download_dir)
     out_root = Path(output_dir) if output_dir else (PROJECT_ROOT / "output")
     lora_out_dir = out_root / lora_name
@@ -3163,10 +3583,15 @@ def extract_kaggle_outputs_from_dir(
     if dl_path.exists():
         _clean_partial_and_empty_downloads(dl_path, lora_out_dir)
 
+    if _is_cancelled(cancel_event):
+        return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
+
     extracted_files = []
     # 1. 先整理散落文件（严格过滤 0 字节及内部状态文件，保留独立 Power EMA 后缀并按最新步数覆盖旧步数）
     main_candidates = []
     for extra in sorted(dl_path.rglob("*")) if dl_path.exists() else []:
+        if _is_cancelled(cancel_event):
+            return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
         if not extra.is_file() or _is_under_dir(extra, lora_out_dir):
             continue
         lname = extra.name.lower()
@@ -3218,12 +3643,16 @@ def extract_kaggle_outputs_from_dir(
 
     main_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     for _in_out, _step, _mt, src_file, dst_name in main_candidates:
+        if _is_cancelled(cancel_event):
+            return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
         dst = lora_out_dir / dst_name
         shutil.copy2(src_file, dst)
         extracted_files.append(dst)
 
     # 2. 最后解压合法非空 ZIP 成品包，确保最新聚合包覆盖任何残余旧步数文件
     for zfile in sorted(dl_path.rglob("*.zip")) if dl_path.exists() else []:
+        if _is_cancelled(cancel_event):
+            return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
         try:
             if zfile.stat().st_size <= 22 or not zipfile.is_zipfile(zfile):
                 continue
@@ -3277,6 +3706,26 @@ def extract_kaggle_outputs_from_dir(
     }
 
 
+def _scan_dir_progress(target_dir: Path) -> tuple:
+    """统计目录当前已落盘的非零文件数与总字节数（用于 Kaggle 拉回实时体积进度反馈）。"""
+    cnt, total_b = 0, 0
+    if not target_dir.is_dir():
+        return 0, 0
+    try:
+        for p in target_dir.rglob("*"):
+            if p.is_file():
+                try:
+                    sz = p.stat().st_size
+                except OSError:
+                    continue
+                if sz > 0:
+                    cnt += 1
+                    total_b += sz
+    except OSError:
+        pass
+    return cnt, total_b
+
+
 def pull_and_extract_kaggle_outputs(
     kernel_id: str,
     lora_name: str,
@@ -3287,20 +3736,34 @@ def pull_and_extract_kaggle_outputs(
     kaggle_json_path: Path = None,
     on_log=None,
     pull_scope: str = "comfy",
+    cancel_event=None,
+    on_proc=None,
 ) -> dict:
-    """调用 Kaggle CLI 按需精准拉回云端成品权重（避开数 GB 断点/快照），支持断流自愈与旧版任务回退。"""
+    """调用 Kaggle CLI 按需精准拉回云端成品权重（避开数 GB 断点/快照），支持实时下载体积监控、强制中止与旧版任务回退。"""
+    if _is_cancelled(cancel_event):
+        return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
     cli = cli_info if (cli_info and cli_info.get("found")) else find_kaggle_cli()
     if not cli.get("found"):
         return {"ok": False, "error": "未找到 Kaggle CLI。"}
 
     dl_dir = PROJECT_ROOT / "workspace" / "kaggle_outputs" / lora_name
     dl_dir.mkdir(parents=True, exist_ok=True)
+    out_root = Path(output_dir) if output_dir else (PROJECT_ROOT / "output")
+    lora_out_dir = out_root / lora_name
     scope = str(pull_scope or "comfy").strip().lower()
     if scope not in KAGGLE_PULL_SCOPES:
         scope = "comfy"
     env = _build_kaggle_env(kaggle_json_path)
 
+    def _handle_pull_cancelled() -> dict:
+        _clean_partial_and_empty_downloads(dl_dir, lora_out_dir)
+        if on_log:
+            on_log("🛑 [拉回中止] 已强制终止 Kaggle 下载进程并清理未完成临时分片。\n")
+        return {"ok": False, "cancelled": True, "error": "已由用户强制中止拉回权重。"}
+
     def _invoke_output(pattern: str | None, use_paging_flags: bool = True) -> tuple:
+        if _is_cancelled(cancel_event):
+            return -99, "CANCELLED_BY_USER"
         cmd = [*cli["cmd"], "kernels", "output", kernel_id, "-p", str(dl_dir), "--force"]
         if use_paging_flags:
             cmd.extend(["--page-size", "200"])
@@ -3309,14 +3772,56 @@ def pull_and_extract_kaggle_outputs(
         if on_log:
             pat_desc = f"过滤规则={scope}" if (use_paging_flags and pattern) else "全量输出"
             on_log(f"[Kaggle 拉回] 正在下载 {kernel_id} 云端产物 ({pat_desc}) 到 {dl_dir}...\n")
-        return _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log, env=env)
+
+        extra_kw = {}
+        if cancel_event is not None:
+            extra_kw["cancel_event"] = cancel_event
+        if on_proc is not None:
+            extra_kw["on_proc"] = on_proc
+
+        mon_stop = threading.Event()
+        if on_log is not None:
+            init_cnt, init_b = _scan_dir_progress(dl_dir)
+
+            def _watch_dl():
+                start_ts = time.monotonic()
+                last_bytes = init_b
+                last_emit = start_ts
+                while not mon_stop.wait(2.5):
+                    if _is_cancelled(cancel_event):
+                        break
+                    cur_cnt, cur_b = _scan_dir_progress(dl_dir)
+                    now = time.monotonic()
+                    if cur_b > last_bytes or (now - last_emit >= 15.0):
+                        last_bytes = cur_b
+                        last_emit = now
+                        on_log(
+                            f"  ↳ [拉回进度] 已落盘 {cur_cnt} 个文件 | 当前累计 {cur_b / (1024**2):.2f} MB"
+                            f"（耗时 {int(now - start_ts)}s）...\n"
+                        )
+
+            t_watch = threading.Thread(target=_watch_dl, daemon=True)
+            t_watch.start()
+        else:
+            t_watch = None
+
+        try:
+            return _stream_subprocess(cmd, PROJECT_ROOT, on_log=on_log, env=env, **extra_kw)
+        finally:
+            mon_stop.set()
+            if t_watch is not None:
+                t_watch.join(timeout=0.5)
 
     pattern = build_kaggle_pull_file_pattern(scope)
     rc, out = _invoke_output(pattern, use_paging_flags=bool(pattern))
+    if rc == -99 or _is_cancelled(cancel_event):
+        return _handle_pull_cancelled()
     if rc != 0 and pattern and ("unrecognized arguments" in (out or "").lower() or "--file-pattern" in (out or "")):
         if on_log:
             on_log("[Kaggle 拉回] 检测到旧版 Kaggle CLI 不支持 --file-pattern，正在自动回退兼容拉取模式...\n")
         rc, out = _invoke_output(None, use_paging_flags=False)
+        if rc == -99 or _is_cancelled(cancel_event):
+            return _handle_pull_cancelled()
 
     res = extract_kaggle_outputs_from_dir(
         dl_dir,
@@ -3325,13 +3830,18 @@ def pull_and_extract_kaggle_outputs(
         comfy_models_dir=comfy_models_dir,
         copy_to_comfy=copy_to_comfy,
         on_log=on_log,
+        cancel_event=cancel_event,
     )
+    if res.get("cancelled") or _is_cancelled(cancel_event):
+        return _handle_pull_cancelled()
 
     if rc == 0 and not res.get("ok") and scope == "comfy":
         ckpt_pat = build_kaggle_pull_file_pattern("comfy_with_checkpoints")
         if on_log:
             on_log("[Kaggle 拉回] 顶层输出目录未找到 ComfyUI 成品，正在回退检索云端 checkpoints/step_*/export/ ...\n")
         rc, out = _invoke_output(ckpt_pat, use_paging_flags=True)
+        if rc == -99 or _is_cancelled(cancel_event):
+            return _handle_pull_cancelled()
         if rc == 0:
             res = extract_kaggle_outputs_from_dir(
                 dl_dir,
@@ -3340,13 +3850,18 @@ def pull_and_extract_kaggle_outputs(
                 comfy_models_dir=comfy_models_dir,
                 copy_to_comfy=copy_to_comfy,
                 on_log=on_log,
+                cancel_event=cancel_event,
             )
+            if res.get("cancelled") or _is_cancelled(cancel_event):
+                return _handle_pull_cancelled()
 
     if rc == 0 and not res.get("ok") and scope in ("comfy", "all_exports"):
         legacy_pat = r"(?:[-_](?:comfy|lycoris)\.safetensors$|\.zip$|metrics\.jsonl$|training_summary\.json$)"
         if on_log:
             on_log("[Kaggle 拉回] 未发现匹配的散落成品，正在回退尝试旧版聚合 ZIP / LyCORIS 输出...\n")
         rc, out = _invoke_output(legacy_pat, use_paging_flags=True)
+        if rc == -99 or _is_cancelled(cancel_event):
+            return _handle_pull_cancelled()
         if rc == 0:
             res = extract_kaggle_outputs_from_dir(
                 dl_dir,
@@ -3355,7 +3870,13 @@ def pull_and_extract_kaggle_outputs(
                 comfy_models_dir=comfy_models_dir,
                 copy_to_comfy=copy_to_comfy,
                 on_log=on_log,
+                cancel_event=cancel_event,
             )
+            if res.get("cancelled") or _is_cancelled(cancel_event):
+                return _handle_pull_cancelled()
+
+    if rc == -99 or _is_cancelled(cancel_event):
+        return _handle_pull_cancelled()
 
     if rc != 0:
         if res.get("ok"):

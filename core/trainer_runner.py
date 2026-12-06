@@ -302,13 +302,17 @@ def request_graceful_pause(workspace_dir: Path) -> Path:
 
 def force_kill_process_tree(pid: int) -> None:
     """Windows 下级联强制清理主训练进程及其全部子孙进程树（kogine/python）。"""
-    subprocess.run(
-        ["taskkill", "/F", "/T", "/PID", str(pid)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=NO_WINDOW,
-        check=False,
-    )
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=6,
+            check=False,
+        )
+    except Exception:
+        pass
 
 
 def rescue_latest_weights(lora_name: str, output_dir: str, comfy_models_dir: str, copy_to_comfy: bool) -> int:

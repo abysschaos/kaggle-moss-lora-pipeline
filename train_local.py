@@ -50,7 +50,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.5"
+    return "1.10.6"
 
 
 APP_VERSION = _load_app_version()
@@ -2571,6 +2571,7 @@ MAX_TOKENS = {max_tokens_val}
 OVERLONG = "{args.overlong}"
 {caption_cfg_str}
 CAPTION_VARIANTS = {cap_variants_val}
+SEED = {seed_val}
 TEXT_DROP = {text_drop_val}
 LATENT_CACHE = "offline"
 TEXT_CACHE = "offline"

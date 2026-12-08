@@ -1477,6 +1477,55 @@ class ExternalUrlFlowTests(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_train_moss_hf_429_xet_fallback_helpers(self):
+        """校验 train_moss.py 中底模与数据集 HF 下载在遇到 429/CAS 异常时自动切换 HF_HUB_DISABLE_XET=1 子进程重试。"""
+        import ast
+
+        moss_src = (PROJECT_ROOT / "train_moss.py").read_text(encoding="utf-8")
+        tree = ast.parse(moss_src)
+        func_nodes = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "_hf_download_with_xet_fallback",
+                "_hf_snapshot_download_with_xet_fallback",
+            ):
+                func_nodes[node.name] = ast.get_source_segment(moss_src, node)
+
+        self.assertIn("_hf_download_with_xet_fallback", func_nodes)
+        self.assertIn("_hf_snapshot_download_with_xet_fallback", func_nodes)
+        self.assertNotIn("hf_hub_download(\n    repo_id=", moss_src)
+
+        ns = {
+            "os": os,
+            "sys": sys,
+            "subprocess": subprocess,
+            "hf_hub_download": mock.Mock(
+                side_effect=RuntimeError("CAS Client Error: HTTP status client error (429 Too Many Requests)")
+            ),
+        }
+        exec(func_nodes["_hf_download_with_xet_fallback"], ns)
+
+        fake_proc = mock.Mock(returncode=0, stdout="DOWNLOADED_PATH=/tmp/models/test.safetensors\n", stderr="")
+        with mock.patch.dict(os.environ, {"HF_XET_HIGH_PERFORMANCE": "1"}, clear=False), \
+             mock.patch("subprocess.run", return_value=fake_proc) as m_run, \
+             mock.patch("time.sleep") as m_sleep:
+            out_path = ns["_hf_download_with_xet_fallback"](
+                "Comfy-Org/MOSS-Image",
+                "text_encoders/qwen3.5_9b_int8_convrot.safetensors",
+                "/tmp/models",
+                token="hf_test_secret_token",
+                max_retries=3,
+            )
+
+        self.assertEqual(out_path, "/tmp/models/test.safetensors")
+        m_sleep.assert_called_once_with(5)
+        m_run.assert_called_once()
+        call_kwargs = m_run.call_args.kwargs
+        self.assertEqual(call_kwargs["env"]["HF_HUB_DISABLE_XET"], "1")
+        self.assertNotIn("HF_XET_HIGH_PERFORMANCE", call_kwargs["env"])
+        self.assertEqual(call_kwargs["env"]["HF_TOKEN"], "hf_test_secret_token")
+        self.assertNotIn("hf_test_secret_token", " ".join(m_run.call_args.args[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $VersionFile = Join-Path $ProjectRoot "VERSION"
 $Version = (Get-Content $VersionFile -Raw -Encoding UTF8).Trim()
-if (-not $Version) { $Version = "1.10.5" }
+if (-not $Version) { $Version = "1.10.6" }
 
 $BuildScript = Join-Path $PSScriptRoot "build_exe.ps1"
 & $BuildScript -CreateDesktopShortcut:$CreateDesktopShortcut

@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.10.5")
-        self.assertEqual(train_local._load_app_version(), "1.10.5")
+        self.assertEqual(ver, "1.10.6")
+        self.assertEqual(train_local._load_app_version(), "1.10.6")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)
@@ -1290,6 +1290,23 @@ class PresetsAndMathTest(unittest.TestCase):
             self.assertEqual(dry_json["timestep_mu"], -0.65)
             self.assertEqual(dry_json["timestep_mu_end"], -0.15)
             self.assertEqual(dry_json["timestep_slide_window"], 0.6)
+
+    def test_dual_track_data_config_syncs_seed_for_offline_text_cache(self):
+        """确保云端与本地双轨生成的 _data.py 离线缓存配置均包含 SEED={seed_val}，杜绝非零种子触发 CacheMiss。"""
+        import re
+
+        moss_src = (PROJECT_ROOT / "train_moss.py").read_text(encoding="utf-8")
+        local_src = (PROJECT_ROOT / "train_local.py").read_text(encoding="utf-8")
+
+        m_cloud = re.search(r'data_cfg_content = f"""(.*?)"""', moss_src, re.S)
+        self.assertIsNotNone(m_cloud, "train_moss.py missing data_cfg_content")
+        self.assertIn("SEED = {seed_val}", m_cloud.group(1))
+        self.assertIn("TEXT_CACHE = \"offline\"", m_cloud.group(1))
+
+        m_local = re.search(r'data_cfg_code = f"""(.*?)"""', local_src, re.S)
+        self.assertIsNotNone(m_local, "train_local.py missing data_cfg_code")
+        self.assertIn("SEED = {seed_val}", m_local.group(1))
+        self.assertIn("TEXT_CACHE = \"offline\"", m_local.group(1))
 
 
 if __name__ == "__main__":

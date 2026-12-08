@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.6] - 2026-12-08
+
+### Fixed
+- **修复双轨离线文本缓存漏写 `SEED` 导致的非零种子 `CacheMiss` 崩溃（[`train_moss.py`](train_moss.py) / [`train_local.py`](train_local.py) / [`tests/test_presets_and_math.py`](tests/test_presets_and_math.py)）**：
+  - 修复云端 [`train_moss.py`](train_moss.py)（`data_cfg_content`）与本地 [`train_local.py`](train_local.py)（`data_cfg_code`）生成给 `scripts/data/cache_text.py` 的 `_data.py` 配置缺少 `SEED = {seed_val}` 的缺陷：当使用 `train.jsonl`（`CAPTION = "mix"` + `CAPTION_VARIANTS = 4`）且 `seed != 0`（如 `seed = 1017`）时，建缓存按默认 `SEED = 0` 计算随机变体而训练阶段按 `SEED = 1017` 校验签名，导致启动训练时直接触发 `CacheMiss`。现已强制将 `SEED = {seed_val}` 同步写入双轨 `_data.py`。
+- **修复云端 Hugging Face 拉取底模与数据集遇 `429 Too Many Requests` / Xet CAS 限流崩溃问题（[`train_moss.py`](train_moss.py) / [`tests/test_external_url_flow.py`](tests/test_external_url_flow.py)）**：
+  - 为 [`train_moss.py`](train_moss.py) 新增 `_hf_download_with_xet_fallback()` 与 `_hf_snapshot_download_with_xet_fallback()`，覆盖 HF 私有数据集拉取与 DiT / Text Encoder / VAE 三大底模下载：首轮保留默认通道高速拉取，一旦命中 `429`、`too many requests`、`CAS Client Error`、`xet`、`reconstruction` 等异常，自动执行退避重试（`5 * attempt` 秒）并在独立子进程导入 `huggingface_hub` 前锁定 `HF_HUB_DISABLE_XET=1`（同时清除 `HF_XET_HIGH_PERFORMANCE`）走标准 HTTPS 分块下载恢复。
+
 ## [1.10.5] - 2026-12-06
 
 ### Changed
@@ -470,7 +478,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.5...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.6...HEAD
+[1.10.6]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.5...v1.10.6
 [1.10.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.4...v1.10.5
 [1.10.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...v1.10.4
 [1.10.3]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.2...v1.10.3

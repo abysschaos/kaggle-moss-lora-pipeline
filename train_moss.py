@@ -24,7 +24,7 @@ def _load_app_version() -> str:
             return ver
     except Exception:
         pass
-    return "1.10.5"
+    return "1.10.6"
 
 
 def _normalize_hf_dataset_repo(raw: str) -> str:
@@ -817,7 +817,74 @@ if hf_repo_arg:
         dl_kwargs["token"] = HF_TOKEN
     if hf_subdir_arg:
         dl_kwargs["allow_patterns"] = [f"{hf_subdir_arg}/**"]
-    snapshot_download(**dl_kwargs)
+    def _hf_snapshot_download_with_xet_fallback(kwargs: dict, max_retries: int = 4) -> str:
+        import json as _json
+        import time as _time
+
+        use_no_xet = False
+        last_err = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                if not use_no_xet and attempt == 1:
+                    return snapshot_download(**kwargs)
+
+                fallback_env = os.environ.copy()
+                fallback_env["HF_HUB_DISABLE_XET"] = "1"
+                fallback_env.pop("HF_XET_HIGH_PERFORMANCE", None)
+                sub_kwargs = dict(kwargs)
+                tok = sub_kwargs.pop("token", None)
+                if tok:
+                    fallback_env["HF_TOKEN"] = str(tok)
+                    fallback_env["HUGGING_FACE_HUB_TOKEN"] = str(tok)
+
+                py_code = (
+                    "import json, os, sys\n"
+                    "os.environ['HF_HUB_DISABLE_XET'] = '1'\n"
+                    "os.environ.pop('HF_XET_HIGH_PERFORMANCE', None)\n"
+                    "from huggingface_hub import snapshot_download\n"
+                    "kw = json.loads(sys.argv[1])\n"
+                    "tok = os.environ.get('HF_TOKEN') or None\n"
+                    "if tok:\n"
+                    "    kw['token'] = tok\n"
+                    "p = snapshot_download(**kw)\n"
+                    "print('DOWNLOADED_PATH=' + str(p), flush=True)\n"
+                )
+                res = subprocess.run(
+                    [sys.executable, "-c", py_code, _json.dumps(sub_kwargs)],
+                    env=fallback_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if res.returncode == 0:
+                    for line in reversed((res.stdout or "").splitlines()):
+                        if line.startswith("DOWNLOADED_PATH="):
+                            return line.split("=", 1)[1].strip()
+                    return str(kwargs.get("local_dir") or "")
+                err_tail = (res.stderr or res.stdout or "").strip().splitlines()[-12:]
+                raise RuntimeError("\n".join(err_tail) or f"Subprocess exited with code {res.returncode}")
+            except Exception as exc:
+                last_err = exc
+                err_msg = str(exc).lower()
+                is_xet_or_429 = any(
+                    k in err_msg
+                    for k in ("429", "too many requests", "cas client error", "xet", "reconstruction")
+                )
+                if is_xet_or_429 or attempt >= 1:
+                    use_no_xet = True
+                if attempt >= max_retries:
+                    break
+                wait_s = 5 * attempt
+                print(
+                    f" [HF Dataset Warning] Attempt {attempt}/{max_retries} failed "
+                    f"({type(exc).__name__}); retrying in {wait_s}s via HF_HUB_DISABLE_XET=1...",
+                    flush=True,
+                )
+                _time.sleep(wait_s)
+        raise last_err
+
+    _hf_snapshot_download_with_xet_fallback(dl_kwargs)
 
     hf_root = os.path.join(hf_dl_dir, hf_subdir_arg) if (hf_subdir_arg and os.path.isdir(os.path.join(hf_dl_dir, hf_subdir_arg))) else hf_dl_dir
     dataset_source_desc = f"hf:{hf_repo_arg}" + (f"/{hf_subdir_arg}" if hf_subdir_arg else "")
@@ -1546,13 +1613,91 @@ effective_base_prec, base_prec_str = _resolve_base_precision_cfg(
 )
 print(f" [Base Precision] Effective Backbone Mode: {effective_base_prec}")
 
+def _hf_download_with_xet_fallback(
+    repo_id: str,
+    filename: str,
+    local_dir: str,
+    token: str = None,
+    max_retries: int = 4,
+) -> str:
+    """下载 HF 底模权重：优先高速 Xet，遇到 429/CAS/Xet 异常自动回退独立子进程禁用 Xet 重试。"""
+    import time as _time
+
+    use_no_xet = False
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            if not use_no_xet and attempt == 1:
+                return hf_hub_download(
+                    repo_id=repo_id,
+                    filename=filename,
+                    local_dir=local_dir,
+                    token=token,
+                )
+
+            fallback_env = os.environ.copy()
+            fallback_env["HF_HUB_DISABLE_XET"] = "1"
+            fallback_env.pop("HF_XET_HIGH_PERFORMANCE", None)
+            if token:
+                fallback_env["HF_TOKEN"] = str(token)
+                fallback_env["HUGGING_FACE_HUB_TOKEN"] = str(token)
+
+            py_code = (
+                "import os, sys\n"
+                "os.environ['HF_HUB_DISABLE_XET'] = '1'\n"
+                "os.environ.pop('HF_XET_HIGH_PERFORMANCE', None)\n"
+                "from huggingface_hub import hf_hub_download\n"
+                "tok = os.environ.get('HF_TOKEN') or None\n"
+                "p = hf_hub_download(repo_id=sys.argv[1], filename=sys.argv[2], local_dir=sys.argv[3], token=tok)\n"
+                "print('DOWNLOADED_PATH=' + str(p), flush=True)\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", py_code, repo_id, filename, local_dir],
+                env=fallback_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if res.returncode == 0:
+                for line in reversed((res.stdout or "").splitlines()):
+                    if line.startswith("DOWNLOADED_PATH="):
+                        return line.split("=", 1)[1].strip()
+                candidate = os.path.join(local_dir, filename)
+                if os.path.exists(candidate):
+                    return candidate
+                raise RuntimeError("HF fallback download exited 0 but output path was missing.")
+            err_tail = (res.stderr or res.stdout or "").strip().splitlines()[-12:]
+            raise RuntimeError("\n".join(err_tail) or f"Subprocess exited with code {res.returncode}")
+        except Exception as exc:
+            last_err = exc
+            err_msg = str(exc).lower()
+            is_xet_or_429 = any(
+                k in err_msg
+                for k in ("429", "too many requests", "cas client error", "xet", "reconstruction")
+            )
+            if is_xet_or_429 or attempt >= 1:
+                use_no_xet = True
+            if attempt >= max_retries:
+                break
+            wait_s = 5 * attempt
+            mode_tag = "HF_HUB_DISABLE_XET=1 (standard HTTPS)" if use_no_xet else "default"
+            print(
+                f" [HF Download Warning] Attempt {attempt}/{max_retries} failed for {filename} "
+                f"({type(exc).__name__}); retrying in {wait_s}s via {mode_tag}...",
+                flush=True,
+            )
+            _time.sleep(wait_s)
+    raise last_err
+
+
 print(f"\n>>> Downloading Model Weights to /tmp/models (Variant: {selected_variant.upper()} -> Arch: {arch_variant.upper()})...")
 print(f"1/3 Downloading DiT Transformer ({repo_id} :: {hf_filename})...")
-downloaded_dit = hf_hub_download(
+downloaded_dit = _hf_download_with_xet_fallback(
     repo_id=repo_id,
     filename=hf_filename,
     local_dir="/tmp/models",
-    token=HF_TOKEN
+    token=HF_TOKEN,
 )
 dit_final = os.path.join("/tmp/models/diffusion_models", transformer_filename)
 if os.path.exists(downloaded_dit) and os.path.abspath(downloaded_dit) != os.path.abspath(dit_final):
@@ -1561,19 +1706,19 @@ if os.path.exists(downloaded_dit) and os.path.abspath(downloaded_dit) != os.path
         print(f"Moved DiT backbone to: {dit_final}")
 
 print("2/3 Downloading Text Encoder (qwen3.5_9b_int8_convrot.safetensors, ~9.7GB)...")
-hf_hub_download(
+_hf_download_with_xet_fallback(
     repo_id="Comfy-Org/MOSS-Image",
     filename="text_encoders/qwen3.5_9b_int8_convrot.safetensors",
     local_dir="/tmp/models",
-    token=HF_TOKEN
+    token=HF_TOKEN,
 )
 
 print("3/3 Downloading VAE (flux2-vae_small.safetensors, ~168MB)...")
-hf_hub_download(
+_hf_download_with_xet_fallback(
     repo_id="Comfy-Org/MOSS-Image",
     filename="vae/flux2-vae_small.safetensors",
     local_dir="/tmp/models",
-    token=HF_TOKEN
+    token=HF_TOKEN,
 )
 print("All model weights successfully downloaded to /tmp/models!")
 
@@ -1977,6 +2122,7 @@ MAX_TOKENS = {max_tokens_val}
 OVERLONG = "{args.overlong}"
 {caption_cfg_str}
 CAPTION_VARIANTS = {cap_variants_val}
+SEED = {seed_val}
 TEXT_DROP = {text_drop_val}
 LATENT_CACHE = "offline"
 TEXT_CACHE = "offline"

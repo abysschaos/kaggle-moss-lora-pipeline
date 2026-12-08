@@ -80,7 +80,7 @@ flowchart LR
 ### 方式一：Windows 本地极速上手（3 步零黑框启动）
 
 #### 1. 获取项目代码与发行工具
-- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.6)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.6_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
+- **推荐下载便携压缩包**：前往 [GitHub Releases 最新稳定版 (v1.10.7)](https://github.com/abysschaos/kaggle-moss-lora-pipeline/releases/latest) 直接下载自包含纯净便携包 `MOSS_LoRA_Trainer_v1.10.7_Windows.zip`（含完整源码与预编译 `MOSS_LoRA_Trainer.exe`，可对照 `SHA256SUMS.txt` 校验），解压到纯英文目录后直接双击 `MOSS_LoRA_Trainer.exe` 即可（无环境时会自动引导补齐或复用现有整合包）。
 
 #### 2. 环境就绪与原生启动器构建
 - **若本机已安装 ComfyUI / 秋叶 / StabilityMatrix / Conda 整合包**：启动器与控制台会自动全盘扫描并将缺失训练包隔离装入 `runtime/overlay_site`（零污染不破坏他人原有整合包）。
@@ -241,7 +241,7 @@ python train_local.py `
 
 ```text
 kaggle_moss_lora_pipeline/
-├── VERSION                                    # 单一版本信源 (1.10.6)
+├── VERSION                                    # 单一版本信源 (1.10.7)
 ├── LICENSE                                    # Apache License 2.0 开源协议
 ├── CHANGELOG.md                               # Keep a Changelog 1.1.0 演进记录
 ├── README.md                                  # 项目主文档与全双轨操作指南
@@ -340,9 +340,12 @@ kaggle_moss_lora_pipeline/
 
 ## 更新计划 (Roadmap)
 
-以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.6`）：
+以下规划项已列入项目迭代路线图（当前稳定版本为 `v1.10.7`）：
 
-### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.6`)
+### 1. 已交付核心能力里程碑 (`v1.6.0 ~ v1.10.7`)
+- **✅ 已在 `v1.10.7` 交付 — 任务档案便携分享全链路个人信息脱敏加固与隐私残留自检**：
+  - 扩展 [`PORTABLE_STRIP_KEYS`](core/task_profiles.py) 覆盖 `hf_dataset_repo`、`hf_dataset_subdir`、`kaggle_dataset_slug`、`kaggle_kernel_slug` 与 `r2_prefix`，避免导出分享 JSON 模板时携带 Hugging Face 私有仓库用户名或 Kaggle 个人项目标识；新增通配敏感字段过滤与 `notes`/配置字符串正则洗脱（自动替换 Windows 用户名路径、本机盘符绝对路径、Kaggle/HF 个人直链与 AWS SigV4 预签名链接）；
+  - 新增 [`audit_profile_privacy()`](core/task_profiles.py) 并在 Tab 5【📤 导出模板】选择“便携分享模板”时自动对落盘 JSON 执行零残留复核与反馈，同步更新单元测试覆盖完整校验。
 - **✅ 已在 `v1.10.6` 交付 — 双轨离线缓存 `SEED` 同步修复与云端 HF 429 自动禁 Xet 降级重试**：
   - 修复 [`train_moss.py`](train_moss.py) 与 [`train_local.py`](train_local.py) 生成给 `cache_text.py` 的 `_data.py` 漏写 `SEED = {seed_val}` 导致的非零种子 `train.jsonl` (`mix`) `CacheMiss` 崩溃；
   - 为 [`train_moss.py`](train_moss.py) 拉取 HF 私有数据集与 DiT / Text Encoder / VAE 三大底模接入 `_hf_snapshot_download_with_xet_fallback` 与 `_hf_download_with_xet_fallback`，遇 `429 Too Many Requests` / `CAS Client Error` 自动退避并在独立子进程中强制注入 `HF_HUB_DISABLE_XET=1` 回退标准 HTTPS 恢复下载。

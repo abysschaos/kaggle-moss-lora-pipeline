@@ -12,6 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **通用 SSH/SFTP 云服务器遥控器**：基于 `paramiko` 直连任意 Linux GPU 实例，支持增量 rsync 传图与实时流式拉取 `metrics.jsonl`；
   - **按量算力平台轻量 API 适配**：预留 AutoDL / RunPod / Vast.ai / 腾讯云 HAI 启停机与费用告警接口。
 
+## [1.10.7] - 2026-12-08
+
+### Security
+- **全面加固任务档案便携分享导出（`portable=True`）的个人隐私与本机路径脱敏（[`core/task_profiles.py`](core/task_profiles.py) / [`tests/test_task_profiles.py`](tests/test_task_profiles.py)）**：
+  - 将 `hf_dataset_repo`、`hf_dataset_subdir`、`kaggle_dataset_slug`、`kaggle_kernel_slug` 与 `r2_prefix` 补充纳入 [`PORTABLE_STRIP_KEYS`](core/task_profiles.py)，彻底阻断便携分享模板暴露个人 Hugging Face 用户名、私有仓库结构或 Kaggle 项目标识；
+  - 新增通配敏感键名识别（`secret`、`password`、`api_key`、`private_key`、`hf_token`、`access_token`、`auth_token`）以及 `_scrub_portable_text()` 文本洗脱，在 `portable=True` 时自动清空 `last_loaded_at` 并把 `notes` 与剩余配置字符串中的 Windows 用户名路径（`C:\Users\...`）、本机盘符路径、Kaggle/HF 个人网址与 `X-Amz-Signature=` 预签名直链替换为占位符。
+
+### Added
+- **新增档案隐私残留审计引擎 `audit_profile_privacy()` 与 Tab 5 导出自动自检提示（[`core/task_profiles.py`](core/task_profiles.py) / [`core/__init__.py`](core/__init__.py) / [`ui/app.py`](ui/app.py)）**：
+  - 在 [`core/task_profiles.py`](core/task_profiles.py) 导出 `audit_profile_privacy(profile)`，对密钥、个人账号、仓库名、子集 `path`、`kaggle_projects`、本机路径与云端个人网址残留执行全量扫描；
+  - Tab 5【📤 导出模板】选择导出便携分享模板后自动回读文件执行零残留审计并弹窗确认结果（含自定义备注复核提示）。
+
 ## [1.10.6] - 2026-12-08
 
 ### Fixed
@@ -478,7 +490,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 提供 [gui_local.py](gui_local.py) 图形控制台、[train_local.py](train_local.py) 本地执行引擎、[train_moss.py](train_moss.py) 云端执行脚本及开箱即用 Kaggle Notebook 模板。
 - 提供完整的中文部署手册、参数速查、超参数调优与排错矩阵文档体系。
 
-[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.6...HEAD
+[Unreleased]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.7...HEAD
+[1.10.7]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.6...v1.10.7
 [1.10.6]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.5...v1.10.6
 [1.10.5]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.4...v1.10.5
 [1.10.4]: https://github.com/abysschaos/kaggle-moss-lora-pipeline/compare/v1.10.3...v1.10.4

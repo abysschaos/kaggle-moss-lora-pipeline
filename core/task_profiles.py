@@ -61,7 +61,50 @@ PORTABLE_STRIP_KEYS = frozenset(MACHINE_ENV_KEYS) | {
     "data_dir",
     "resume_path",
     "external_dataset_url",
+    "hf_dataset_repo",
+    "hf_dataset_subdir",
+    "kaggle_dataset_slug",
+    "kaggle_kernel_slug",
+    "r2_prefix",
 }
+
+_SENSITIVE_KEY_SUBSTRS = (
+    "secret",
+    "password",
+    "api_key",
+    "private_key",
+    "hf_token",
+    "access_token",
+    "auth_token",
+)
+
+_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'，。；,;（）()]+", re.IGNORECASE)
+_WIN_ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'，。；,;（）()]+")
+_POSIX_USER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/(?:home|Users)/[^\s\"'，。；,;（）()]+")
+_CLOUD_PERSONAL_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:kaggle\.com/(?:code|datasets)|huggingface\.co/datasets)/[^\s\"'，。；,;（）()]+",
+    re.IGNORECASE,
+)
+_PRESIGNED_URL_RE = re.compile(r"https?://[^\s\"']*X-Amz-Signature=[^\s\"']*", re.IGNORECASE)
+
+
+def _is_sensitive_key_name(key_lower: str) -> bool:
+    if key_lower in FORBIDDEN_SECRET_KEYS or key_lower == "active_profile_id":
+        return True
+    return any(tok in key_lower for tok in _SENSITIVE_KEY_SUBSTRS)
+
+
+def _scrub_portable_text(text: str) -> str:
+    """脱敏便携分享文本中的本机绝对路径、Windows 用户名目录、个人云端项目直链及预签名 URL。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = _PRESIGNED_URL_RE.sub("<REDACTED_SIGNED_URL>", s)
+    s = _CLOUD_PERSONAL_URL_RE.sub("<CLOUD_URL>", s)
+    s = _WIN_USER_PATH_RE.sub("<LOCAL_USER_DIR>", s)
+    s = _WIN_ABS_PATH_RE.sub("<LOCAL_PATH>", s)
+    s = _POSIX_USER_PATH_RE.sub("<LOCAL_PATH>", s)
+    return s
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"con", "prn", "aux", "nul"}
@@ -237,7 +280,7 @@ def sanitize_profile_config(raw_cfg: dict, *, portable: bool = False) -> dict:
         if not isinstance(k, str):
             continue
         kl = k.strip().lower()
-        if kl in FORBIDDEN_SECRET_KEYS or kl == "active_profile_id":
+        if _is_sensitive_key_name(kl):
             continue
         cleaned_in[k.strip()] = v
 
@@ -295,6 +338,16 @@ def sanitize_profile_config(raw_cfg: dict, *, portable: bool = False) -> dict:
     if portable:
         for pk in PORTABLE_STRIP_KEYS:
             merged[pk] = ""
+        for mk, mv in list(merged.items()):
+            if isinstance(mv, str) and mv:
+                if (
+                    "x-amz-signature=" in mv.lower()
+                    or _WIN_USER_PATH_RE.search(mv)
+                    or _WIN_ABS_PATH_RE.search(mv)
+                    or _POSIX_USER_PATH_RE.search(mv)
+                    or _CLOUD_PERSONAL_URL_RE.search(mv)
+                ):
+                    merged[mk] = _scrub_portable_text(mv)
 
     return merged
 
@@ -386,21 +439,66 @@ def normalize_profile_record(data: dict, fallback_id: str = "task", *, portable:
 
     safe_id = sanitize_profile_id(raw_id, fallback=sanitize_profile_id(raw_name, "task"))
     clean_cfg = sanitize_profile_config(raw_cfg, portable=portable)
+    final_notes = _scrub_portable_text(notes) if portable else notes
     return {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "id": safe_id,
         "name": raw_name or safe_id,
         "category": category,
         "tags": tags,
-        "notes": notes,
+        "notes": final_notes,
         "preset_id": preset_id,
         "pinned": pinned,
         "created_at": created_at,
         "updated_at": updated_at,
-        "last_loaded_at": last_loaded_at,
+        "last_loaded_at": "" if portable else last_loaded_at,
         "kaggle_projects": kaggle_projects,
         "config": clean_cfg,
     }
+
+
+def audit_profile_privacy(profile: dict) -> list:
+    """扫描任务档案字典中的潜在隐私或本机路径残留，返回人类可读告警列表（空列表表示零残留）。"""
+    findings = []
+    if not isinstance(profile, dict):
+        return ["档案格式非 JSON 对象"]
+
+    if profile.get("kaggle_projects"):
+        findings.append(f"顶层 kaggle_projects 包含 {len(profile['kaggle_projects'])} 条个人项目网址记录")
+
+    notes_str = str(profile.get("notes", "") or "").strip()
+    if notes_str:
+        if _WIN_USER_PATH_RE.search(notes_str) or _WIN_ABS_PATH_RE.search(notes_str) or _POSIX_USER_PATH_RE.search(notes_str):
+            findings.append("备注 notes 包含本机文件/用户名绝对路径")
+        if _CLOUD_PERSONAL_URL_RE.search(notes_str):
+            findings.append("备注 notes 包含个人 Kaggle / HF 项目或数据集链接")
+        if "x-amz-signature=" in notes_str.lower():
+            findings.append("备注 notes 包含云存储预签名 URL")
+
+    cfg = profile.get("config") if isinstance(profile.get("config"), dict) else {}
+    for k, v in cfg.items():
+        kl = str(k or "").strip().lower()
+        if _is_sensitive_key_name(kl):
+            findings.append(f"配置包含敏感密钥字段: {k}")
+        if k in PORTABLE_STRIP_KEYS and str(v or "").strip() != "":
+            findings.append(f"配置包含应剥离的个人/环境字段 {k}")
+        if k == "subsets" and isinstance(v, list):
+            for idx, item in enumerate(v, start=1):
+                if isinstance(item, dict) and str(item.get("path", "") or "").strip():
+                    findings.append(f"子集 #{idx} 仍保留本机路径 path")
+        elif isinstance(v, str) and v.strip():
+            vs = v.strip()
+            if "x-amz-signature=" in vs.lower():
+                findings.append(f"配置字段 {k} 包含预签名 URL")
+            elif k not in PORTABLE_STRIP_KEYS and (
+                _WIN_USER_PATH_RE.search(vs)
+                or _WIN_ABS_PATH_RE.search(vs)
+                or _POSIX_USER_PATH_RE.search(vs)
+                or _CLOUD_PERSONAL_URL_RE.search(vs)
+            ):
+                findings.append(f"配置字段 {k} 仍包含本机路径或个人云端直链")
+
+    return findings
 
 
 def _generate_unique_id(profiles_dir: Path, raw_name: str, exclude_id: str = "") -> str:

@@ -27,6 +27,7 @@ from core.task_profiles import (
     FORBIDDEN_SECRET_KEYS,
     PORTABLE_STRIP_KEYS,
     PROFILE_SCHEMA_VERSION,
+    audit_profile_privacy,
     build_config_from_preset,
     compute_profile_diff,
     create_continue_task_profile,
@@ -81,14 +82,20 @@ class TaskProfilesTests(unittest.TestCase):
             "comfy_models_dir": "C:/ComfyUI/models",
             "transformer_path": "C:/ComfyUI/models/moss.safetensors",
             "kaggle_username": "my_user",
+            "kaggle_dataset_slug": "alice-ds",
+            "kaggle_kernel_slug": "alice-train",
+            "hf_dataset_repo": "alice/moss-lora-datasets",
+            "hf_dataset_subdir": "my_style",
             "r2_account_id": "acct123",
             "r2_bucket": "private-bkt",
+            "r2_prefix": "my-prefix",
             "r2_access_key_id": "AKIA_PUBLIC",
             "kaggle_api_key": "KAGGLE_SECRET_SHOULD_VANISH",
             "hf_token": "hf_secret_token_should_vanish",
             "r2_secret_access_key": "R2_SECRET_SHOULD_VANISH",
             "r2_dataset_url": "https://r2.example.com/signed?X-Amz-Signature=deadbeef",
             "api_key": "generic_secret",
+            "custom_access_token": "custom_tok_should_vanish",
             "external_dataset_url": "https://x0.at/abc.zip|https://temp.sh/good.zip",
             "multi_subset": True,
             "subsets": [
@@ -97,7 +104,7 @@ class TaskProfilesTests(unittest.TestCase):
             "active_profile_id": "should_not_nest",
         }
         cleaned = sanitize_profile_config(dirty_cfg)
-        for sec_k in FORBIDDEN_SECRET_KEYS | {"active_profile_id"}:
+        for sec_k in FORBIDDEN_SECRET_KEYS | {"active_profile_id", "custom_access_token"}:
             self.assertNotIn(sec_k, cleaned)
         self.assertEqual(cleaned["external_dataset_url"], "https://temp.sh/good.zip")
 
@@ -115,10 +122,15 @@ class TaskProfilesTests(unittest.TestCase):
                 profiles_dir=pdir,
                 category="lokr",
                 tags=["画风", "双卡"],
+                notes="本地目录 C:\\Users\\Alice\\ds 与项目 https://www.kaggle.com/code/my_user/alice-train 以及仓 https://huggingface.co/datasets/alice/moss-lora-datasets",
+                kaggle_projects=[{"kernel_id": "my_user/alice-train", "url": "https://www.kaggle.com/code/my_user/alice-train"}],
             )
             disk_raw = (pdir / f"{rec['id']}.json").read_text(encoding="utf-8")
-            for secret_val in ("KAGGLE_SECRET_SHOULD_VANISH", "hf_secret_token_should_vanish", "R2_SECRET_SHOULD_VANISH", "x0.at", "deadbeef"):
+            for secret_val in ("KAGGLE_SECRET_SHOULD_VANISH", "hf_secret_token_should_vanish", "R2_SECRET_SHOULD_VANISH", "custom_tok_should_vanish", "x0.at", "deadbeef"):
                 self.assertNotIn(secret_val, disk_raw)
+
+            raw_findings = audit_profile_privacy(rec)
+            self.assertTrue(len(raw_findings) >= 4, raw_findings)
 
             portable_file = Path(tmp) / "share_template.json"
             export_task_profile_to_file(rec, portable_file, portable=True)
@@ -126,6 +138,12 @@ class TaskProfilesTests(unittest.TestCase):
             self.assertEqual(exported["schema_version"], PROFILE_SCHEMA_VERSION)
             for k in PORTABLE_STRIP_KEYS:
                 self.assertEqual(exported["config"][k], "", f"portable export leaked {k}")
+            self.assertEqual(exported["kaggle_projects"], [])
+            self.assertEqual(exported["last_loaded_at"], "")
+            self.assertNotIn("C:\\Users\\Alice", exported["notes"])
+            self.assertNotIn("https://www.kaggle.com/code/my_user", exported["notes"])
+            self.assertNotIn("https://huggingface.co/datasets/alice", exported["notes"])
+            self.assertEqual(audit_profile_privacy(exported), [])
             self.assertEqual(exported["config"]["subsets"][0]["path"], "")
             self.assertEqual(exported["config"]["subsets"][0]["trigger"], "trig1")
             self.assertEqual(exported["config"]["algo"], "lokr")

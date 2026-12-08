@@ -62,8 +62,8 @@ class _VarStub:
 class PresetsAndMathTest(unittest.TestCase):
     def test_version_alignment(self):
         ver = load_app_version()
-        self.assertEqual(ver, "1.10.6")
-        self.assertEqual(train_local._load_app_version(), "1.10.6")
+        self.assertEqual(ver, "1.10.7")
+        self.assertEqual(train_local._load_app_version(), "1.10.7")
 
     def test_all_nine_presets_validate_and_align_with_upstream_specs(self):
         self.assertIsInstance(PRESETS, list)

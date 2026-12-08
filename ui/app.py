@@ -30,6 +30,7 @@ from core import (
     PRESETS,
     PROFILE_CATEGORIES,
     PROJECT_ROOT,
+    audit_profile_privacy,
     bootstrap_local_runtime,
     build_config_from_preset,
     build_runtime_pythonpath,
@@ -5484,7 +5485,7 @@ class ModernLocalTrainerGUI:
         portable_choice = messagebox.askyesnocancel(
             "选择导出模式",
             f"准备导出任务档案「{rec['name']}」：\n\n"
-            "• 点击【是】：导出【便携分享模板】（自动剥离本机路径、Kaggle/R2 账号与临时外链，保留全部训练与云端架构参数）\n"
+            "• 点击【是】：导出【便携分享模板】（自动剥离本机路径、Kaggle/HF/R2 账号与私有仓库名、任务 Slug、历史项目链接及临时外链，保留全部训练与架构超参）\n"
             "• 点击【否】：导出【完整本机备份】（保留本机路径与非密钥云端配置，仍绝不含 API Key/Token）\n"
             "• 点击【取消】：中止导出",
         )
@@ -5501,7 +5502,28 @@ class ModernLocalTrainerGUI:
             return
         try:
             out_fp = export_task_profile_to_file(rec, Path(dest), portable=bool(portable_choice))
-            messagebox.showinfo("导出成功", f"任务档案已成功导出至：\n{out_fp}")
+            if portable_choice:
+                exported_obj = json.loads(out_fp.read_text(encoding="utf-8"))
+                findings = audit_profile_privacy(exported_obj)
+                if not findings:
+                    notes_tip = (
+                        "\n\n💡 提示：本机路径与个人链接已自动脱敏；若自定义【备注 notes】写了个人文字描述，分享前请再复核一眼。"
+                        if str(exported_obj.get("notes", "") or "").strip()
+                        else ""
+                    )
+                    messagebox.showinfo(
+                        "导出成功 · 隐私自检通过",
+                        f"任务档案已成功导出至：\n{out_fp}\n\n"
+                        "✅ 隐私脱敏自检通过（0 项本机路径/个人账号/仓库/密钥残留），可安全分享！{notes_tip}",
+                    )
+                else:
+                    messagebox.showwarning(
+                        "导出成功 · 请复核残留字段",
+                        f"任务档案已导出至：\n{out_fp}\n\n⚠️ 自检发现以下待确认项：\n• "
+                        + "\n• ".join(findings[:6]),
+                    )
+            else:
+                messagebox.showinfo("导出成功", f"任务档案已成功导出至：\n{out_fp}")
         except Exception as err:
             messagebox.showerror("导出失败", str(err))
 
